@@ -70,6 +70,21 @@ CLAUDE_CODE_OAUTH_TOKEN=...       # from `claude setup-token`
 chmod 600 ~/.config/gitlab-agent/payments-api.env
 ```
 
+## Choosing the model
+
+**The agent's model.** The first of these that is set wins:
+
+1. `model` in the project config. The poller passes it as `claude --model`.
+2. `ANTHROPIC_MODEL` in the project's `.env`.
+3. `"model"` in `~/.config/gitlab-agent/claude/settings.json`. Use this to pick one model for every project.
+4. Your account's default.
+
+Your own `~/.claude/settings.json` is not used, because the agent has its own config dir. The service reads only the `.env` file, not your shell profile. When you test by hand, your exported shell variables count too.
+
+**Second-opinion reviewer (optional).** Set `reviewer_model` in the config, or `GITLAB_AGENT_REVIEWER_MODEL=...` in the `.env` (the config wins). When either is set, implement and feedback jobs run the built-in `/code-review` and `/security-review` as usual (on the agent's model), then ask the `reviewer` subagent, running on this model, for a second review and fix what it finds. When neither is set, there is no second review.
+
+The poller's `started` log line shows what's in effect, e.g. `"model": "not pinned", "reviewer_model": "claude-opus-5-5"`.
+
 ## 3. Install the unit and the agent's Claude config
 
 ```bash

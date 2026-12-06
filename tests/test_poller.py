@@ -48,9 +48,11 @@ class JobTestBase(unittest.TestCase):
         p.write_text(json.dumps(data))
         return str(p)
 
-    def run_job(self, mode, kind="plan", item=None):
+    def run_job(self, mode, kind="plan", item=None, extra_env=None):
         item = item or {"kind": "issue", "iid": 7, "title": "Add DELETE", "source_branch": None}
         env = {**os.environ, "FAKE_MODE": mode, "GITLAB_TOKEN": "x"}
+        env.pop(poller.REVIEWER_MODEL_ENV, None)
+        env.update(extra_env or {})
         sleeps = []
         job_dir, outcome, self.facts = poller.run_job(self.cfg, Action(kind, item, "planning"),
                                                       base_env=env, sleep=sleeps.append)
@@ -119,6 +121,59 @@ class RunJobTest(JobTestBase):
         tools = argv[argv.index("--allowedTools") + 1].split(",")
         for t in ("Edit", "Bash(git *)", "Bash(make test)", "Bash(pytest *)", "Skill", "Agent"):
             self.assertIn(t, tools)
+
+    def agents_arg(self, argv):
+        if "--agents" not in argv:
+            return None
+        return json.loads(argv[argv.index("--agents") + 1])
+
+    def test_reviewer_model_from_config(self):
+        self.cfg["reviewer_model"] = "claude-opus-5-5"
+        job_dir, _, calls, _ = self.run_job("ok", kind="implement")
+        agents = self.agents_arg(calls[0]["argv"])
+        self.assertEqual(agents["reviewer"]["model"], "claude-opus-5-5")
+        self.assertIn("Read", agents["reviewer"]["tools"])
+        self.assertTrue(agents["reviewer"]["prompt"])
+        self.assertIn("reviewer subagent: on (model claude-opus-5-5)", (job_dir / "prompt.md").read_text())
+
+    def test_reviewer_model_from_env(self):
+        job_dir, _, calls, _ = self.run_job(
+            "ok", kind="implement", extra_env={poller.REVIEWER_MODEL_ENV: "claude-sonnet-5-5"})
+        self.assertEqual(self.agents_arg(calls[0]["argv"])["reviewer"]["model"], "claude-sonnet-5-5")
+
+    def test_reviewer_model_config_beats_env(self):
+        self.cfg["reviewer_model"] = "claude-opus-5-5"
+        _, _, calls, _ = self.run_job(
+            "ok", kind="implement", extra_env={poller.REVIEWER_MODEL_ENV: "claude-sonnet-5-5"})
+        self.assertEqual(self.agents_arg(calls[0]["argv"])["reviewer"]["model"], "claude-opus-5-5")
+
+    def test_reviewer_model_on_feedback_and_resume(self):
+        self.cfg["reviewer_model"] = "claude-opus-5-5"
+        seed = self.tmp / "seed"
+        git("checkout", "-b", "agent/7-x", cwd=seed)
+        git("push", str(self.tmp / "remote" / "g" / "p.git"), "agent/7-x", cwd=seed)
+        item = {"kind": "mr", "iid": 4, "title": "x", "source_branch": "agent/7-x"}
+        _, _, calls, _ = self.run_job("ratelimit_then_ok", kind="feedback", item=item)
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(self.agents_arg(call["argv"])["reviewer"]["model"], "claude-opus-5-5")
+
+    def test_no_reviewer_model(self):
+        job_dir, _, calls, _ = self.run_job("ok", kind="implement")
+        self.assertIsNone(self.agents_arg(calls[0]["argv"]))
+        self.assertIn("reviewer subagent: off", (job_dir / "prompt.md").read_text())
+
+    def test_plan_never_gets_reviewer(self):
+        self.cfg["reviewer_model"] = "claude-opus-5-5"
+        _, _, calls, _ = self.run_job("ok", kind="plan")
+        self.assertIsNone(self.agents_arg(calls[0]["argv"]))
+
+    def test_reviewer_agent_reads_repo_definition(self):
+        agent = poller.reviewer_agent("m")
+        self.assertIn("Reviews this job's diff", agent["description"])
+        self.assertEqual(agent["tools"], ["Read", "Grep", "Glob", "Bash"])
+        self.assertTrue(agent["prompt"].startswith("Review `git diff"))
+        self.assertNotIn("---", agent["prompt"])
 
     def test_feedback_clones_mr_branch(self):
         seed = self.tmp / "seed"

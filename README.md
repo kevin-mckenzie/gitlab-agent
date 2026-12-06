@@ -5,7 +5,7 @@ A poller watches one GitLab project and runs headless Claude Code (`claude -p`) 
 1. Anyone labels an issue `agent::request`.
 2. The agent posts a plan on the issue and waits (`agent::plan-review`).
 3. An approver sets `agent::approved`, or comments to get a revised plan.
-4. The agent builds it on a branch, runs scoped tests, `/simplify`, `/code-review --fix`, `/security-review`, then the full test suite once, opens an MR and requests review (`agent::in-review`).
+4. The agent builds it on a branch, runs scoped tests, `/simplify`, `/code-review --fix`, `/security-review`, optionally a second-opinion review on a separate model (`reviewer_model`), then the full test suite once, opens an MR and requests review (`agent::in-review`).
 5. You comment on the MR (the agent pushes fixes and replies in the threads) or merge it.
 
 Problems the agent notices along the way become `agent::proposed` issues. Relabel one `agent::request` to have it picked up.
@@ -101,7 +101,8 @@ Try it by hand first: `python3 -m agent.poller --config ... --once --dry-run` pr
 | `simplify` | Run `/simplify` during implement |
 | `claude_bin`, `glab_bin` | Binaries |
 | `claude_config_dir` | Optional; default `~/.config/gitlab-agent/claude` |
-| `model`, `reviewer_model` | Pin models, or null for the default |
+| `model` | Pin the agent's model (`--model`), or null to use the environment (see the [quick start](docs/QUICKSTART.md#choosing-the-model)) |
+| `reviewer_model` | Optional second-opinion review: the `reviewer` subagent runs on this model after `/code-review` and `/security-review` in implement and feedback jobs. Null = falls back to `GITLAB_AGENT_REVIEWER_MODEL`; neither = off |
 | `max_turns`, `timeout_minutes` | Per job: `plan` (also used by revise), `implement`, `feedback` |
 | `rate_limit_cooldown_seconds` | Wait before resuming a rate-limited job |
 | `max_stop_nudges` | Optional, default 3: how many times the Stop hook sends the agent back to finish a job |

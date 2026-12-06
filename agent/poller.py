@@ -45,6 +45,8 @@ DEFAULTS = {
     "max_stop_nudges": 3,
     "max_new_issues_per_job": 3,
 }
+REVIEWER_MODEL_ENV = "GITLAB_AGENT_REVIEWER_MODEL"
+REVIEWER_JOBS = ("implement", "feedback")
 REQUIRED = ["gitlab_url", "project_id", "project_path", "default_branch", "approvers", "work_dir", "test_command"]
 
 READ_TOOLS = ["Read", "Glob", "Grep", "Bash(glab *)", "Bash(git log *)", "Bash(git show *)",
@@ -165,7 +167,26 @@ def docker_notes(cfg):
     return "\n".join(lines) + "\n"
 
 
-def template_values(cfg, item, kind, job_dir, branch):
+def reviewer_model(cfg, env):
+    """Model for the second-opinion reviewer subagent: config wins, then the env var; None = off."""
+    return cfg.get("reviewer_model") or env.get(REVIEWER_MODEL_ENV) or None
+
+
+def reviewer_agent(model, home_src=None):
+    """The `reviewer` subagent for --agents, from claude-home/agents/reviewer.md, pinned to model."""
+    src = Path(home_src or REPO_ROOT / "claude-home") / "agents" / "reviewer.md"
+    _, front, body = src.read_text().split("---\n", 2)
+    meta = dict(line.split(":", 1) for line in front.splitlines() if ":" in line)
+    meta = {k.strip(): v.strip() for k, v in meta.items()}
+    return {
+        "description": meta["description"],
+        "tools": [t.strip() for t in meta["tools"].split(",") if t.strip()],
+        "prompt": body.strip(),
+        "model": model,
+    }
+
+
+def template_values(cfg, item, kind, job_dir, branch, reviewer=None):
     return {
         "DOCKER_NOTES": docker_notes(cfg),
         "REGISTRY": cfg.get("_registry") or "",
@@ -177,6 +198,7 @@ def template_values(cfg, item, kind, job_dir, branch):
         "TEST_COMMAND": cfg["test_command"],
         "SCOPED_TEST_HINT": cfg.get("scoped_test_hint") or "",
         "SIMPLIFY": "on" if cfg.get("simplify") else "off",
+        "REVIEWER": "on (model %s)" % reviewer if reviewer else "off",
         "MAX_NEW_ISSUES": str(cfg["max_new_issues_per_job"]),
         "MARKER": rules.MARKER,
         "JOB_DIR": str(job_dir),
@@ -208,7 +230,7 @@ def render_system(values, home_src=None):
 RATE_RE = re.compile(r"rate.?limit|\b429\b|overloaded", re.I)
 
 
-def claude_argv(cfg, kind, job_dir, system_prompt, resume=None):
+def claude_argv(cfg, kind, job_dir, system_prompt, resume=None, reviewer=None):
     prompt = "Continue the job." if resume else "Read and follow %s" % (Path(job_dir) / "prompt.md")
     fam = job_family(kind)
     argv = [cfg["claude_bin"], "-p", prompt,
@@ -220,6 +242,9 @@ def claude_argv(cfg, kind, job_dir, system_prompt, resume=None):
             "--append-system-prompt", system_prompt]
     if cfg.get("model"):
         argv += ["--model", cfg["model"]]
+    if reviewer and kind in REVIEWER_JOBS:
+        # Overrides the same-named agent file in CLAUDE_CONFIG_DIR/agents for this session only.
+        argv += ["--agents", json.dumps({"reviewer": reviewer_agent(reviewer)})]
     if resume:
         argv += ["--resume", resume]
     return argv
@@ -270,7 +295,7 @@ def is_rate_limited(returncode, result, stdout, stderr):
     return bool(RATE_RE.search(text))
 
 
-def run_claude(cfg, kind, job_dir, env, system_prompt, sleep=time.sleep):
+def run_claude(cfg, kind, job_dir, env, system_prompt, sleep=time.sleep, reviewer=None):
     """Run the worker, resuming after rate limits. Returns (status, last result dict);
     status is 'done', 'timeout' or 'rate_limited'."""
     job_dir = Path(job_dir)
@@ -283,7 +308,7 @@ def run_claude(cfg, kind, job_dir, env, system_prompt, sleep=time.sleep):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return "timeout", result
-        argv = claude_argv(cfg, kind, job_dir, system_prompt, resume=session)
+        argv = claude_argv(cfg, kind, job_dir, system_prompt, resume=session, reviewer=reviewer)
         rc, out, err = run_process(argv, cwd=str(job_dir / "repo"), env=env, timeout=remaining)
         (job_dir / "claude.json").write_text(out or "")
         if attempt > 1:
@@ -388,10 +413,12 @@ def run_job(cfg, action, base_env=None, sleep=time.sleep):
     try:
         if docker_error:
             return fail("registry_login_failed", docker_error)
-        values = template_values(cfg, item, kind, job_dir, branch)
+        reviewer = reviewer_model(cfg, env) if kind in REVIEWER_JOBS else None
+        values = template_values(cfg, item, kind, job_dir, branch, reviewer=reviewer)
         (job_dir / "prompt.md").write_text(render_prompt(kind, values))
         system_prompt = render_system(values)
-        status, result = run_claude(cfg, kind, job_dir, env, system_prompt, sleep=sleep)
+        status, result = run_claude(cfg, kind, job_dir, env, system_prompt, sleep=sleep,
+                                    reviewer=reviewer)
         if status == "timeout":
             return fail("timeout", result=result)
         if status == "rate_limited":
@@ -556,7 +583,9 @@ def startup(cfg, gl, dry_run=False):
         log("recover", kind=item["kind"], iid=item["iid"], frm=item["label"], to=label, dry_run=dry_run)
         if not dry_run:
             gl.set_label(item["kind"], item["iid"], label)
-    log("started", user=user, project=cfg.get("project_path"), approvers=cfg["approvers"])
+    log("started", user=user, project=cfg.get("project_path"), approvers=cfg["approvers"],
+        model=cfg.get("model") or os.environ.get("ANTHROPIC_MODEL") or "not pinned",
+        reviewer_model=reviewer_model(cfg, os.environ) or "off")
     return user
 
 

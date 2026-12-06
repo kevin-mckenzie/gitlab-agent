@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Reviews this job's diff against the issue and plan before it goes to a human. Read-only. Fallback, used only if the built-in /code-review and /security-review skills aren't available.
+description: Reviews this job's diff against the issue and plan before it goes to a human. Read-only. Second opinion after the built-in /code-review and /security-review when the job's prompt says it is on; otherwise a fallback if those skills aren't available.
 tools: Read, Grep, Glob, Bash
 model: inherit
 ---
