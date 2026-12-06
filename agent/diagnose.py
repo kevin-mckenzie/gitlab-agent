@@ -20,6 +20,7 @@ REASONS = {
     "poller_error": "the poller itself hit an error: {detail}",
 }
 
+STATUSES = ("ok", "needs_info", "needs_replan", "split", "failed")
 MAX_STEPS = 8
 MAX_MESSAGE = 1500
 
@@ -37,9 +38,20 @@ def read_outcome(job_dir):
         return None, "not valid JSON (%s)" % e
     if not isinstance(data, dict):
         return None, "not a JSON object"
-    if data.get("status") not in ("ok", "needs_info", "needs_replan", "failed"):
-        return None, "status is %r, expected ok, needs_info, needs_replan or failed" % data.get("status")
+    if data.get("status") not in STATUSES:
+        return None, "status is %r, expected %s" % (data.get("status"), ", ".join(STATUSES))
+    if data["status"] == "split" and not split_issues(data):
+        return None, "status is split but issues is not a non-empty list of issue numbers"
     return data, None
+
+
+def split_issues(outcome):
+    """The child issue numbers of a split outcome, or [] if the list is missing or malformed."""
+    issues = outcome.get("issues")
+    if not isinstance(issues, list) or not all(isinstance(i, int) and not isinstance(i, bool)
+                                               for i in issues):
+        return []
+    return issues
 
 
 def find_transcript(claude_config_dir, session_id, job_dir=None):

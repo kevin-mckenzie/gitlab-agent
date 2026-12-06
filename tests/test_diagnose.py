@@ -46,6 +46,12 @@ class OutcomeTest(unittest.TestCase):
         self.assertIn("not valid JSON", diagnose.read_outcome(d)[1])
         (d / "outcome.json").write_text('{"status": "ok"}')
         self.assertEqual(diagnose.read_outcome(d), ({"status": "ok"}, None))
+        (d / "outcome.json").write_text('{"status": "split", "issues": [11, 12]}')
+        self.assertEqual(diagnose.read_outcome(d)[0]["issues"], [11, 12])
+        for bad in ('{"status": "split"}', '{"status": "split", "issues": []}',
+                    '{"status": "split", "issues": ["#11"]}'):
+            (d / "outcome.json").write_text(bad)
+            self.assertIn("issues", diagnose.read_outcome(d)[1])
 
 
 class UnpushedTest(tp.JobTestBase):

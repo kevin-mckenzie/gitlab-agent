@@ -16,7 +16,8 @@ NEXT_STEPS = {
     "plan": "post the plan (or your questions) on the issue",
     "revise": "post the revised plan (or your questions) on the issue",
     "implement": "finish the implement-issue skill: run the full test suite, push the branch, "
-                 "open the MR, file follow-ups",
+                 "open the MR, file follow-ups (or, for a split proposal, finish the split-issue "
+                 "skill: file and link the issues, comment on the parent)",
     "feedback": "finish the address-feedback skill: run the full test suite, push, reply in each thread",
 }
 
@@ -34,10 +35,15 @@ def check(job_dir, job):
     if not isinstance(data, dict):
         return "%s is not a JSON object" % path
     status = data.get("status")
-    if status not in ("ok", "needs_info", "needs_replan", "failed"):
-        return "%s has status %r; it must be ok, needs_info, needs_replan or failed" % (path, status)
+    if status not in ("ok", "needs_info", "needs_replan", "split", "failed"):
+        return "%s has status %r; it must be ok, needs_info, needs_replan, split or failed" % (path, status)
     if job.get("kind") == "implement" and status == "ok" and not data.get("mr_iid"):
         return "%s says ok but has no mr_iid" % path
+    if status == "split":
+        issues = data.get("issues")
+        if not isinstance(issues, list) or not issues or not all(
+                isinstance(i, int) and not isinstance(i, bool) for i in issues):
+            return "%s says split but has no issues list (the new issue numbers)" % path
     return None
 
 

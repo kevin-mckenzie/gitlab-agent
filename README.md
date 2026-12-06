@@ -3,12 +3,12 @@
 A poller watches one GitLab project and runs headless Claude Code (`claude -p`) for each step of an issue's life, so the team works only in GitLab:
 
 1. Anyone labels an issue `agent::request`.
-2. The agent posts a plan on the issue and waits (`agent::plan-review`).
+2. The agent posts a plan on the issue and waits (`agent::plan-review`). If the issue is too big or bundles unrelated requests, it proposes splitting it into smaller issues instead.
 3. An approver sets `agent::approved`, or comments to get a revised plan.
 4. The agent builds it on a branch, runs scoped tests, `/simplify`, `/code-review --fix`, `/security-review`, optionally a second-opinion review on a separate model (`reviewer_model`), then the full test suite once, opens an MR and requests review (`agent::in-review`).
 5. You comment on the MR (the agent pushes fixes and replies in the threads) or merge it.
 
-Problems the agent notices along the way become `agent::proposed` issues. Relabel one `agent::request` to have it picked up.
+An approved split proposal becomes `agent::proposed` child issues linked to the original, which gets `agent::split`; you close it. Problems the agent notices along the way also become `agent::proposed` issues. Relabel one `agent::request` to have it picked up.
 
 **New here? Start with the [quick start](docs/QUICKSTART.md)**, a step-by-step walkthrough from config to a running service.
 
@@ -33,7 +33,7 @@ Python 3.9+ standard library only, plus the `glab` CLI and `git` 2.31+.
 
 ## How it decides
 
-Each agent issue or MR carries one `agent::` label: `proposed`, `request`, `planning`, `plan-review`, `approved`, `implementing`, `in-review`, `revising`, `blocked`. People set `request` and `approved`; the poller sets the rest. GitLab labels and comments are the only state.
+Each agent issue or MR carries one `agent::` label: `proposed`, `request`, `planning`, `plan-review`, `approved`, `implementing`, `in-review`, `revising`, `blocked`, `split`. People set `request` and `approved`; the poller sets the rest. GitLab labels and comments are the only state.
 
 Every `poll_interval_seconds` the poller picks at most one job (feedback > implement > revise > plan, oldest first) and runs it to completion:
 
@@ -45,16 +45,35 @@ Every `poll_interval_seconds` the poller picks at most one job (feedback > imple
 | issue `approved`, label set by anyone else | back to `plan-review`, with a comment naming who can approve |
 | MR `in-review` with a new approver comment | MR `revising`, run **feedback**, then `in-review` |
 | implement reports `needs_replan` | `plan-review`, with the agent's explanation |
+| the approved plan was a split proposal | implement files the child issues instead (`agent::proposed`, linked), then the issue gets `split` with a comment listing them; you close it |
 | a job fails or times out | `blocked`, with a diagnosis comment (see below) |
 | a job hits a rate limit | wait `rate_limit_cooldown_seconds`, resume the session; up to 5 tries |
 | at startup, an item in `planning` / `implementing` / `revising` | set back to `request` / `approved` / `in-review` so it runs again |
 
-### One GitLab account for agent and people
+### GitLab identity: the agent's own account, or yours
 
-This POC runs with **your own** GitLab token and Linux account, so the agent's comments have the same author as yours. To tell them apart (a workaround until agents get their own accounts), everything the agent or poller writes on GitLab (comments, thread replies, MR descriptions, follow-up issues) **starts with the line `AGENT COMMENT`** and ends with a hidden marker, `<!-- gitlab-agent -->`:
+`GITLAB_TOKEN` decides who the agent is on GitLab. Two setups work:
+
+- **The agent's own account (recommended)**: a group service account, or any user that isn't in `approvers`. Its comments, MRs and commits carry its own name, and approvers can approve its MRs (GitLab's "prevent author approval" stops you approving MRs your own token opened). Creating one is in the [quick start](docs/QUICKSTART.md#1b-the-agents-gitlab-account).
+- **Your own account** (the fallback): your own personal access token, with you in `approvers`. The agent's comments then have the same author as yours.
+
+The poller works out which one it has at startup, from the `identity` config field (default `auto`):
+
+| `identity` | Mode |
+|---|---|
+| `auto` | **shared** if the token's user is in `approvers`, else **separate** |
+| `shared` | always shared |
+| `separate` | always separate; refuses to start if the token's user is an approver, since their comments couldn't be told from the agent's |
+
+The `started` log line shows the result, e.g. `"user": "agent-bot", "identity": "separate"`.
+
+**Separate mode.** Anything the token's user writes is the agent's. Its writing also ends with a hidden marker, `<!-- gitlab-agent -->`, so it can be recognised after a switch between modes, but it has no visible label. A **new approver comment** is a comment by someone in `approvers` that is newer than the agent's latest comment. MRs the agent opened, or that carry the marker, are handled. Commits are authored by the agent's account: the name, and the commit email (falling back to `<username>@noreply.<host>`), come from GitLab's `/user`.
+
+**Shared mode.** Everything the agent or poller writes on GitLab (comments, thread replies, MR descriptions, follow-up issues) **starts with the line `AGENT COMMENT`** and ends with the marker:
 
 - A **new approver comment** is a comment *without* either label, by someone in `approvers`, newer than the latest agent comment.
 - Only MRs whose description carries the label are handled.
+- Commits use your Linux user's git identity.
 - Safety net: after each job the poller adds the missing parts of the label to anything your account posted *during* the job (comments on the item and its MR, the MR description, new `agent::proposed` issues). Comments from before the job started are never touched. Side effect: a comment *you* post on the same item while its job is running is labelled as the agent's and won't trigger anything; post it again after the job finishes. The VM's clock must be NTP-synced, since the job window is compared with GitLab's timestamps.
 
 ## Install
@@ -70,8 +89,8 @@ On the VM, as your own user:
      GITLAB_TOKEN=glpat-...
      CLAUDE_CODE_OAUTH_TOKEN=...   # or whatever model env works on your network
      ```
-     The token needs the `api` and `write_repository` scopes.
-4. **Labels**: `set -a; . ~/.config/gitlab-agent/<project>.env; set +a; python3 -m agent.poller --config ~/.config/gitlab-agent/<project>.json setup-labels`
+     `GITLAB_TOKEN` is the agent's service account's token, or your own (see [GitLab identity](#gitlab-identity-the-agents-own-account-or-yours)). It needs the `api` and `write_repository` scopes and at least the Developer role on the project.
+4. **Labels**: `set -a; . ~/.config/gitlab-agent/<project>.env; set +a; python3 -m agent.poller --config ~/.config/gitlab-agent/<project>.json setup-labels`. Re-run it after an upgrade that adds a label (such as `agent::split`); labels that already exist are skipped.
 5. **Agent Claude config**: `make install` writes the systemd unit and copies `claude-home/` into `~/.config/gitlab-agent/claude/` (the poller sets `CLAUDE_CONFIG_DIR` to it, so your own Claude Code sessions are unaffected). If the model endpoint needs env vars (base URL, CA certs), add them to that directory's `settings.json` under `env`; `install-home` keeps them on re-install. The directory starts without a login: use a token in the `.env` (`claude setup-token`) or run `CLAUDE_CONFIG_DIR=~/.config/gitlab-agent/claude claude` once and `/login`.
 6. **Start**:
    ```
@@ -89,6 +108,7 @@ Try it by hand first: `python3 -m agent.poller --config ... --once --dry-run` pr
 | `gitlab_url`, `ca_bundle` | GitLab base URL; CA bundle for glab (`SSL_CERT_FILE`), or null |
 | `project_id`, `project_path`, `default_branch` | The project |
 | `approvers` | Usernames whose comments and `approved` labels count |
+| `identity` | `auto` (default), `shared` or `separate`: whether the token is an approver's own or the agent's (see [GitLab identity](#gitlab-identity-the-agents-own-account-or-yours)) |
 | `branch_prefix` | Agent branches are `<prefix><iid>-<slug>` |
 | `work_dir` | Job dirs go in `work_dir/jobs/<timestamp>-<kind>-<iid>/` (prompt, clone, `claude.json`, `outcome.json`) |
 | `poll_interval_seconds` | Tick interval |
@@ -107,6 +127,7 @@ Try it by hand first: `python3 -m agent.poller --config ... --once --dry-run` pr
 | `rate_limit_cooldown_seconds` | Wait before resuming a rate-limited job |
 | `max_stop_nudges` | Optional, default 3: how many times the Stop hook sends the agent back to finish a job |
 | `max_new_issues_per_job` | Cap on follow-up issues per job |
+| `max_split_issues` | Optional, default 5: most child issues a split proposal may have |
 
 ## Docker and the container registry
 
@@ -114,11 +135,11 @@ With `docker` set in the project config, agents can use Docker like a Developer 
 
 - **Rules:** implement and feedback jobs may run any `docker` command. Plan and revise jobs may only look: `docker version`, `info`, `images`, `image ls`/`inspect`, `buildx version`.
 - **Daemon:** the poller sets `DOCKER_CONTEXT` (from `docker.context`, e.g. `default` = the system daemon at `/var/run/docker.sock`) for the agent only. Your own CLI setting is untouched. Your Linux user must be in the `docker` group.
-- **Registry:** at startup the poller reads the project's registry path from the GitLab API (`container_registry_image_prefix`, e.g. `registry.gitlab.com/group/project`). With `docker.login` on, it logs in to that registry before each job with the project token, using a Docker config dir inside the job dir. That dir is deleted when the job ends, so the token never lands in `~/.docker/config.json`. The agent is told the image path and that it's logged in. A failed login blocks the job with a `registry_login_failed` diagnosis.
+- **Registry:** at startup the poller reads the project's registry path from the GitLab API (`container_registry_image_prefix`, e.g. `registry.gitlab.com/group/project`). With `docker.login` on, it logs in to that registry before each job with `GITLAB_TOKEN`, using a Docker config dir inside the job dir. That dir is deleted when the job ends, so the token never lands in `~/.docker/config.json`. The agent is told the image path and that it's logged in. A failed login blocks the job with a `registry_login_failed` diagnosis.
 
 ## Security (accepted for the POC)
 
-- The agent holds the project token through glab, so it can do anything the token's role can in the project.
+- The agent holds `GITLAB_TOKEN` through glab, so it can do anything that token's user can do. With your own token, that means everything you can do, on every project you can reach. A service account limits it to the projects it's a member of, at the role you gave it.
 - The agent runs as your Linux user and can read and change anything you can.
 - With `docker` on, the agent can do anything the Docker daemon can, which is effectively root on the host (for example, a container that mounts `/`).
 - There's no spend cap, and anyone with project access can request a plan.

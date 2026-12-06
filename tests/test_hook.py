@@ -50,6 +50,15 @@ class HookTest(unittest.TestCase):
         self.assertIn("no mr_iid", out["reason"])
         self.assertIn("open the MR", out["reason"])
 
+    def test_split_needs_issues(self):
+        self.write_job("implement")
+        (self.job / "outcome.json").write_text('{"status": "split", "summary": "s", "issues": [11, 12]}')
+        self.assertIsNone(self.run_hook())
+        (self.job / "outcome.json").write_text('{"status": "split", "summary": "s"}')
+        out = self.run_hook()
+        self.assertIn("no issues list", out["reason"])
+        self.assertIn("split-issue", out["reason"])
+
     def test_invalid_json_names_the_error(self):
         (self.job / "outcome.json").write_text("{nope")
         self.assertIn("not valid JSON", self.run_hook()["reason"])

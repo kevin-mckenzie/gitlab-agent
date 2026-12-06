@@ -288,6 +288,7 @@ class FakeGlab:
         self.note_map = notes or {}
         self.event_map = events or {}
         self.writes = []
+        self.agent_prefix = True
 
     def list_items(self, kind, label):
         return [v for (k, _), v in self.items.items() if k == kind and label in v["labels"]]
@@ -313,7 +314,7 @@ class FakeGlab:
             it["labels"] = [x for x in it["labels"] if not x.startswith("agent::")] + ["agent::" + label]
 
     def comment(self, kind, iid, body):
-        self.writes.append(("comment", kind, iid, rules.agent_text(body)))
+        self.writes.append(("comment", kind, iid, rules.agent_text(body, prefix=self.agent_prefix)))
 
     def edit_note(self, kind, iid, nid, body):
         self.writes.append(("edit_note", kind, iid, nid, body))
@@ -532,3 +533,124 @@ class StdlibOnlyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SEP_CFG = {"approvers": ["alice"], "default_branch": "main", "gitlab_url": "https://gitlab.example",
+           "_user": "agent-bot", "_identity": "separate"}
+
+
+def startup_glab(user_info, **kw):
+    gl = FakeGlab(**kw)
+    gl.current_user = lambda: user_info
+    gl.user_exists = lambda name: True
+    return gl
+
+
+class IdentityTest(unittest.TestCase):
+    def test_auto_resolves_by_approvers(self):
+        cfg = dict(CFG, identity="auto")
+        gl = startup_glab({"username": "alice"})
+        poller.startup(cfg, gl)
+        self.assertEqual(cfg["_identity"], "shared")
+        self.assertTrue(gl.agent_prefix)
+        cfg = dict(CFG, identity="auto")
+        gl = startup_glab({"username": "agent-bot"})
+        poller.startup(cfg, gl)
+        self.assertEqual((cfg["_identity"], cfg["_user"]), ("separate", "agent-bot"))
+        self.assertFalse(gl.agent_prefix)
+
+    def test_forced_modes(self):
+        cfg = dict(CFG, identity="separate")
+        with self.assertRaises(SystemExit):
+            poller.startup(cfg, startup_glab({"username": "alice"}))
+        cfg = dict(CFG, identity="shared")
+        poller.startup(cfg, startup_glab({"username": "agent-bot"}))
+        self.assertEqual(cfg["_identity"], "shared")
+        with self.assertRaises(SystemExit):
+            poller.startup(dict(CFG, identity="bot"), startup_glab({"username": "agent-bot"}))
+
+    def test_separate_recovery_keeps_approval(self):
+        events = {("issue", 1): [{"action": "add", "label": {"name": "agent::approved"},
+                                  "user": {"username": "alice"}, "created_at": "2026-12-01T00:00:00Z"}]}
+        gl = startup_glab({"username": "agent-bot"}, issues=[raw_issue(1, "implementing")], events=events)
+        cfg = dict(CFG)
+        poller.startup(cfg, gl)
+        self.assertIn(("label", "issue", 1, "approved"), gl.writes)
+        gl.event_map[("issue", 1)].append({"action": "add", "label": {"name": "agent::approved"},
+                                           "user": {"username": "agent-bot"},
+                                           "created_at": "2026-12-06T00:00:00Z"})
+        action = poller.tick(cfg, gl, "agent-bot", dry_run=True)
+        self.assertEqual(action.kind, "implement")
+
+    def test_separate_skips_safety_net_and_prefix(self):
+        mr_raw = {"iid": 1, "title": "MR", "labels": ["agent::in-review"], "source_branch": "agent/1-x",
+                  "created_at": "2026-12-01T00:00:00Z", "description": "x",
+                  "author": {"username": "agent-bot"}}
+        gl = FakeGlab(mrs=[mr_raw], notes={("mr", 1): [note(10, "2026-12-06T13:59:55Z", "please fix")]})
+        gl.agent_prefix = False
+
+        def job(cfg, action, sleep=None):
+            gl.note_map[("mr", 1)].append(note(11, "2026-12-06T14:01:00Z", "reply", author="agent-bot"))
+            return None, {"status": "failed", "summary": "nope"}, None
+
+        with mock.patch.object(poller, "run_job", side_effect=job), clock():
+            poller.tick(SEP_CFG, gl, "agent-bot")
+        self.assertEqual([w for w in gl.writes if w[0] in ("edit_note", "description")], [])
+        comment = [w for w in gl.writes if w[0] == "comment"][0][3]
+        self.assertFalse(comment.startswith("AGENT COMMENT"))
+        self.assertTrue(comment.endswith(MARKER))
+
+    def test_identity_env(self):
+        base = {"PATH": "/bin"}
+        self.assertEqual(poller.identity_env(dict(SEP_CFG, _identity="shared"), base), base)
+        cfg = dict(SEP_CFG, _user_info={"username": "agent-bot", "name": "Agent Bot",
+                                        "email": "bot@x", "commit_email": "commit@x"})
+        env = poller.identity_env(cfg, base)
+        self.assertEqual((env["GIT_AUTHOR_NAME"], env["GIT_AUTHOR_EMAIL"], env["GIT_COMMITTER_EMAIL"]),
+                         ("Agent Bot", "commit@x", "commit@x"))
+        env = poller.identity_env(dict(SEP_CFG, _user_info={"username": "agent-bot"}), base)
+        self.assertEqual((env["GIT_AUTHOR_NAME"], env["GIT_AUTHOR_EMAIL"]),
+                         ("agent-bot", "agent-bot@noreply.gitlab.example"))
+
+    def test_system_prompt_per_mode(self):
+        item = {"iid": 1}
+        shared = poller.render_system(poller.template_values(dict(SEP_CFG, _identity="shared", project_path="g/p",
+            branch_prefix="agent/", test_command="t", max_new_issues_per_job=3), item, "plan", "/j", None))
+        self.assertIn("same GitLab user as the approvers", shared)
+        self.assertIn("**first line** is exactly `AGENT COMMENT`", shared)
+        sep = poller.render_system(poller.template_values(dict(SEP_CFG, project_path="g/p",
+            branch_prefix="agent/", test_command="t", max_new_issues_per_job=3), item, "plan", "/j", None))
+        self.assertIn("You post as GitLab user `agent-bot`", sep)
+        self.assertNotIn("**first line**", sep)
+        self.assertIn(MARKER, sep)
+        self.assertNotIn("{{", sep)
+
+
+class SplitTest(unittest.TestCase):
+    def test_split_labels_parent_and_children_get_safety_net(self):
+        approved = [{"action": "add", "label": {"name": "agent::approved"}, "user": {"username": "alice"},
+                     "created_at": "2026-12-06T13:59:00Z"}]
+        gl = FakeGlab(issues=[raw_issue(1, "approved"),
+                              raw_issue(11, "proposed", created="2026-12-06T14:02:00Z", description="Split from #1.")],
+                      events={("issue", 1): approved})
+        outcome = {"status": "split", "summary": "two parts", "issues": [11]}
+        with mock.patch.object(poller, "run_job", return_value=(None, outcome, None)), clock():
+            poller.tick(dict(CFG), gl, "alice")
+        self.assertIn(("label", "issue", 1, "split"), gl.writes)
+        self.assertEqual([w for w in gl.writes if w[0] == "label" and w[1] == "mr"], [])
+        comment = [w for w in gl.writes if w[0] == "comment"][0][3]
+        self.assertIn("#11", comment)
+        fixed = [w[2] for w in gl.writes if w[0] == "description" and w[1] == "issue"]
+        self.assertEqual(fixed, [11])
+
+    def test_split_label_is_set_up(self):
+        self.assertIn("split", poller.LABEL_COLORS)
+        self.assertEqual(set(poller.LABEL_COLORS), set(rules.AGENT_LABELS))
+
+    def test_split_cap_in_system_prompt(self):
+        cfg = dict(CFG, project_path="g/p", branch_prefix="agent/", test_command="t",
+                   max_new_issues_per_job=3, max_split_issues=4)
+        system = poller.render_system(poller.template_values(cfg, {"iid": 1}, "plan", "/j", None))
+        self.assertIn("at most 4 child issues", system)
+        self.assertIn("link_type=relates_to", system)
+

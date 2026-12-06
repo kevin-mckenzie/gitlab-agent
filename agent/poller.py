@@ -44,7 +44,10 @@ DEFAULTS = {
     "rate_limit_max_tries": 5,
     "max_stop_nudges": 3,
     "max_new_issues_per_job": 3,
+    "max_split_issues": 5,
+    "identity": "auto",
 }
+IDENTITIES = ("auto", "shared", "separate")
 REVIEWER_MODEL_ENV = "GITLAB_AGENT_REVIEWER_MODEL"
 REVIEWER_JOBS = ("implement", "feedback")
 REQUIRED = ["gitlab_url", "project_id", "project_path", "default_branch", "approvers", "work_dir", "test_command"]
@@ -69,6 +72,7 @@ LABEL_COLORS = {
     "in-review": ("#004e00", "MR is ready for review"),
     "revising": ("#f0ad4e", "Feedback job running"),
     "blocked": ("#d9534f", "Needs a person; reason in a comment"),
+    "split": ("#8fbc8f", "Split into child issues; close when happy with the split"),
 }
 
 
@@ -130,6 +134,63 @@ def git_env(cfg, base):
     return env
 
 
+def shared_identity(cfg):
+    """True when the agent posts as an approver's own account (see rules module docstring)."""
+    return cfg.get("_identity", "shared") == "shared"
+
+
+def resolve_identity(cfg, user):
+    """'shared' or 'separate' for the token's user. auto: shared if the token belongs to an
+    approver (their comments and the agent's share an author), else separate."""
+    mode = cfg.get("identity") or "auto"
+    if mode not in IDENTITIES:
+        raise SystemExit("identity must be one of %s, not %r" % (", ".join(IDENTITIES), mode))
+    is_approver = user in cfg["approvers"]
+    if mode == "auto":
+        return "shared" if is_approver else "separate"
+    if mode == "separate" and is_approver:
+        raise SystemExit("identity is 'separate' but the token's user %r is an approver; use the "
+                         "agent's own account's token, or identity 'shared'" % user)
+    return mode
+
+
+def identity_env(cfg, base):
+    """Separate mode: commits are authored by the agent's account, not the Linux user's git
+    identity. Shared mode: unchanged."""
+    env = dict(base)
+    if shared_identity(cfg):
+        return env
+    info = cfg.get("_user_info") or {}
+    user = info.get("username") or cfg.get("_user")
+    if not user:
+        return env
+    host = re.sub(r"^https?://", "", cfg["gitlab_url"]).split("/")[0]
+    name = info.get("name") or user
+    email = (info.get("commit_email") or info.get("email") or info.get("public_email")
+             or "%s@noreply.%s" % (user, host))
+    env.update({"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email})
+    return env
+
+
+def identity_text(cfg):
+    """(IDENTITY_NOTE, AGENT_LABEL_RULE) for CLAUDE.md."""
+    marker = "`%s`" % rules.MARKER
+    if shared_identity(cfg):
+        return ("You post as the same GitLab user as the approvers, so label everything you "
+                "write on GitLab (issue and MR comments, thread replies, MR descriptions, new "
+                "issues).",
+                "Label it like this: the **first line** is exactly `%s`, and the **last line** is "
+                "exactly %s. Comments that start with `%s` or carry that marker are yours (or the "
+                "poller's); comments without them are from people."
+                % (rules.AGENT_PREFIX, marker, rules.AGENT_PREFIX))
+    return ("You post as GitLab user `%s`, your own account; the approvers are other people. "
+            "Comments by `%s` are yours (or the poller's)." % (cfg.get("_user"), cfg.get("_user")),
+            "Label everything you write on GitLab (issue and MR comments, thread replies, MR "
+            "descriptions, new issues): the **last line** is exactly %s. Don't add an "
+            "`%s` line." % (marker, rules.AGENT_PREFIX))
+
+
 def allowed_tools(kind, cfg, job_dir):
     tools = list(READ_TOOLS)
     # Every job may write inside the job dir (outcome.json, comment drafts).
@@ -187,7 +248,10 @@ def reviewer_agent(model, home_src=None):
 
 
 def template_values(cfg, item, kind, job_dir, branch, reviewer=None):
+    identity_note, label_rule = identity_text(cfg)
     return {
+        "IDENTITY_NOTE": identity_note,
+        "AGENT_LABEL_RULE": label_rule,
         "DOCKER_NOTES": docker_notes(cfg),
         "REGISTRY": cfg.get("_registry") or "",
         "REGISTRY_IMAGE": cfg.get("_registry_image") or "",
@@ -200,6 +264,7 @@ def template_values(cfg, item, kind, job_dir, branch, reviewer=None):
         "SIMPLIFY": "on" if cfg.get("simplify") else "off",
         "REVIEWER": "on (model %s)" % reviewer if reviewer else "off",
         "MAX_NEW_ISSUES": str(cfg["max_new_issues_per_job"]),
+        "MAX_SPLIT_ISSUES": str(cfg.get("max_split_issues") or DEFAULTS["max_split_issues"]),
         "MARKER": rules.MARKER,
         "JOB_DIR": str(job_dir),
         "OUTCOME": str(Path(job_dir) / "outcome.json"),
@@ -398,6 +463,7 @@ def run_job(cfg, action, base_env=None, sleep=time.sleep):
 
     env = glab_env(cfg, base_env)
     env = git_env(cfg, env)
+    env = identity_env(cfg, env)
     env["CLAUDE_CONFIG_DIR"] = cfg["claude_config_dir"]
     env["AGENT_JOB_DIR"] = str(job_dir)
     if not env.get("GITLAB_TOKEN"):
@@ -523,6 +589,8 @@ def execute(cfg, gl, user, action, sleep=time.sleep):
     mr_iid = outcome.get("mr_iid")
     if action.kind == "implement" and label == "in-review":
         gl.set_label("mr", mr_iid, "in-review")
+    if not shared_identity(cfg):
+        return  # the agent's own account: its writing is told apart by author
     label_agent_writing(gl, user, target, iid, known, started, finished)
     if action.kind == "implement" and mr_iid:
         # The MR may be new or (on a retry) existing: no snapshot, the time bound decides.
@@ -533,8 +601,9 @@ def execute(cfg, gl, user, action, sleep=time.sleep):
 
 # -- poller ---------------------------------------------------------------------
 
-def fetch(gl, wanted):
-    """wanted: [(kind, label, with_notes, with_events)] -> normalised items, deduped."""
+def fetch(gl, wanted, agent_user=None):
+    """wanted: [(kind, label, with_notes, with_events)] -> normalised items, deduped.
+    agent_user: the agent's own account (separate mode), whose label events are ignored."""
     items, seen = [], set()
     for kind, label, with_notes, with_events in wanted:
         for raw in gl.list_items(kind, rules.PREFIX + label):
@@ -547,7 +616,7 @@ def fetch(gl, wanted):
             seen.add(key)
             notes = gl.notes(kind, raw["iid"]) if with_notes else None
             events = gl.label_events(kind, raw["iid"]) if with_events else None
-            items.append(rules.normalize(kind, raw, notes, events))
+            items.append(rules.normalize(kind, raw, notes, events, agent_user=agent_user))
     return items
 
 
@@ -565,8 +634,12 @@ RECOVER_QUERY = [
 
 
 def startup(cfg, gl, dry_run=False):
-    user = gl.current_user()["username"]
+    info = gl.current_user()
+    user = info["username"]
     cfg["_user"] = user
+    cfg["_user_info"] = info
+    cfg["_identity"] = resolve_identity(cfg, user)
+    gl.agent_prefix = shared_identity(cfg)
     if cfg.get("docker"):
         info = gl.project_info() or {}
         prefix = info.get("container_registry_image_prefix")
@@ -579,18 +652,19 @@ def startup(cfg, gl, dry_run=False):
     for name in cfg["approvers"]:
         if not gl.user_exists(name):
             raise SystemExit("approver %r is not a user on %s" % (name, cfg["gitlab_url"]))
-    for item, label in rules.recover(fetch(gl, RECOVER_QUERY)):
+    for item, label in rules.recover(fetch(gl, RECOVER_QUERY, rules.agent_user(cfg))):
         log("recover", kind=item["kind"], iid=item["iid"], frm=item["label"], to=label, dry_run=dry_run)
         if not dry_run:
             gl.set_label(item["kind"], item["iid"], label)
-    log("started", user=user, project=cfg.get("project_path"), approvers=cfg["approvers"],
+    log("started", user=user, identity=cfg["_identity"], project=cfg.get("project_path"),
+        approvers=cfg["approvers"],
         model=cfg.get("model") or os.environ.get("ANTHROPIC_MODEL") or "not pinned",
         reviewer_model=reviewer_model(cfg, os.environ) or "off")
     return user
 
 
 def tick(cfg, gl, user, dry_run=False, sleep=time.sleep):
-    action = rules.decide(fetch(gl, TICK_QUERY), cfg)
+    action = rules.decide(fetch(gl, TICK_QUERY, rules.agent_user(cfg)), cfg)
     if action is None:
         log("idle")
         return None

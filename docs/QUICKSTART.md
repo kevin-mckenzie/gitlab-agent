@@ -57,12 +57,35 @@ Tips:
   - Your Linux user must be in the `docker` group. To use a different binary, set `docker_bin` at the top level of the config (default `docker`).
   - With Docker on, the agent can effectively get root on the host. See the README's security notes.
 
+## 1b. The agent's GitLab account
+
+Give the agent its own account if you can: then its comments, MRs and commits are its own, and you can approve its MRs. You need to be an Owner of the top-level group.
+
+GitLab calls these **service accounts**. On a self-managed instance they need Premium or Ultimate, and an admin must allow top-level group owners to create them (see [NETWORK-NOTES](../NETWORK-NOTES.md)). In the UI, use the top-level group's **Settings → Service accounts**. With glab (your own token loaded, `GROUP` = the top-level group's id):
+
+```bash
+# 1. Create the account. Note the "id" and "username" it returns.
+glab api -X POST groups/$GROUP/service_accounts -f name="GitLab agent" -f username=gitlab-agent-bot
+
+# 2. Give it a token. The output's "token" goes into the .env below; it is shown only once.
+glab api -X POST groups/$GROUP/service_accounts/<id>/personal_access_tokens \
+  -f name=payments-api -f 'scopes[]=api' -f 'scopes[]=write_repository' -f expires_at=2027-12-01
+
+# 3. Make it a Developer (access_level 30) on the group, or on just the project.
+glab api -X POST groups/$GROUP/members -f user_id=<id> -f access_level=30
+#   or: glab api -X POST projects/123/members -f user_id=<id> -f access_level=30
+```
+
+Keep yourself in `approvers` and leave the bot out. The poller then runs in **separate** mode by itself.
+
+**If service accounts aren't available**, use your own personal access token in step 2 instead. With you in `approvers`, the poller runs in **shared** mode: everything the agent writes starts with an `AGENT COMMENT` line, and commits carry your name. You can switch to a service account later by changing only `GITLAB_TOKEN`. See the README's [GitLab identity](../README.md#gitlab-identity-the-agents-own-account-or-yours) section.
+
 ## 2. Secrets
 
 Create `~/.config/gitlab-agent/payments-api.env`:
 
 ```
-GITLAB_TOKEN=glpat-...            # scopes: api, write_repository
+GITLAB_TOKEN=glpat-...            # the agent's token (or yours); scopes: api, write_repository
 CLAUDE_CODE_OAUTH_TOKEN=...       # from `claude setup-token`
 ```
 
@@ -111,7 +134,7 @@ python3 -m agent.poller --config $CFG setup-labels
 ```
 {"ts": "...", "event": "label", "name": "agent::proposed"}
 {"ts": "...", "event": "label", "name": "agent::request"}
-...                                   (9 labels, ending with agent::blocked)
+...                                   (10 labels, ending with agent::split)
 ```
 
 ## 5. Try it by hand
@@ -123,11 +146,11 @@ python3 -m agent.poller --config $CFG --once --dry-run
 ```
 
 ```
-{"ts": "...", "event": "started", "user": "your.username", "project": "team/payments-api", "approvers": [...]}
+{"ts": "...", "event": "started", "user": "gitlab-agent-bot", "identity": "separate", "project": "team/payments-api", "approvers": [...]}
 {"ts": "...", "event": "idle"}
 ```
 
-At startup the poller checks that each approver exists. If one doesn't, it exits with `approver 'x' is not a user on ...`.
+Check that `user` and `identity` are what you expect: `separate` with the agent's account, `shared` with your own token. At startup the poller also checks that each approver exists. If one doesn't, it exits with `approver 'x' is not a user on ...`.
 
 Now label a small, low-risk issue (say #42) `agent::request` in GitLab and run the dry run again:
 
@@ -148,7 +171,7 @@ python3 -m agent.poller --config $CFG --once
  "job_dir": "/home/you/gitlab-agent/work/payments-api/jobs/<timestamp>-plan-42", ...}
 ```
 
-Issue #42 now has a plan comment that starts with `AGENT COMMENT`, and it's labelled `agent::plan-review`. The job directory has the prompt, the Claude output and `outcome.json`, which is useful if something looks off.
+Issue #42 now has a plan comment by the agent's account (in shared mode it is by you, and starts with `AGENT COMMENT`), and it's labelled `agent::plan-review`. The job directory has the prompt, the Claude output and `outcome.json`, which is useful if something looks off.
 
 ## 6. Run it as a service
 
@@ -165,7 +188,7 @@ Stop or restart it with `systemctl --user stop|restart gitlab-agent@payments-api
 ## 7. Day to day (all in GitLab)
 
 1. **Request:** anyone labels an issue `agent::request`. The agent posts a plan and sets `agent::plan-review`.
-2. **Review the plan:** an approver comments to get a revised plan, or sets `agent::approved`.
+2. **Review the plan:** an approver comments to get a revised plan, or sets `agent::approved`. For an issue that's too big, or that bundles unrelated requests, the agent posts a **split proposal** instead: a list of smaller issues in a suggested order. Discuss it the same way ("merge 2 and 3", "don't split"). Approving it files the children as `agent::proposed` issues linked to the original, and labels the original `agent::split`. Close the original, then relabel each child `agent::request` when you want it planned.
 3. **Implement:** the agent works on branch `agent/42-<slug>`. It runs scoped tests, `/simplify`, `/code-review --fix` and `/security-review`, then the full `test_command` once. It opens an MR and sets `agent::in-review` on the issue and the MR.
 4. **Review the MR:** comment on it and the agent pushes fixes and replies in the threads. Or merge it.
 5. **Follow-ups:** problems the agent notices become `agent::proposed` issues. Relabel one `agent::request` to have it picked up.

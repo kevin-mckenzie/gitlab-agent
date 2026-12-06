@@ -21,5 +21,6 @@
   "max_turns": {"plan": 60, "implement": 200, "feedback": 120},
   "timeout_minutes": {"plan": 20, "implement": 120, "feedback": 60},
   "rate_limit_cooldown_seconds": 180,
-  "max_new_issues_per_job": 3
+  "max_new_issues_per_job": 3,
+  "identity": "auto"
 }

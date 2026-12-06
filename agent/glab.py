@@ -78,6 +78,8 @@ class Glab:
         self._run = run
         self._sleep = sleep
         self.retries = retries
+        # Visible AGENT COMMENT line on comments: shared identity only (set by poller.startup).
+        self.agent_prefix = True
 
     # -- core ---------------------------------------------------------------
 
@@ -163,8 +165,10 @@ class Glab:
         )
 
     def comment(self, kind, iid, body):
-        """Post a note labelled as the agent's (AGENT COMMENT prefix + hidden marker)."""
-        return self.api(self._item(kind, iid) + "/notes", method="POST", fields={"body": agent_text(body)})
+        """Post a note labelled as the agent's (hidden marker, plus the AGENT COMMENT prefix
+        in shared mode)."""
+        return self.api(self._item(kind, iid) + "/notes", method="POST",
+                        fields={"body": agent_text(body, prefix=self.agent_prefix)})
 
     def edit_note(self, kind, iid, note_id, body):
         return self.api(

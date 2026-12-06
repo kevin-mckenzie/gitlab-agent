@@ -3,9 +3,14 @@
 No I/O here. The poller fetches GitLab data, normalises it with `normalize`,
 and asks `decide`. Everything is unit tested in tests/test_rules.py.
 
-Single-identity POC: the agent posts as the same GitLab user as the approver,
-so the agent's own writing is told apart by text, not by author: it starts with the
-visible line AGENT_PREFIX and ends with the hidden MARKER.
+Two identity modes (the poller picks one at startup, see poller.startup):
+- shared: the agent posts as the same GitLab user as the approver, so the agent's own
+  writing is told apart by text, not by author: it starts with the visible line
+  AGENT_PREFIX and ends with the hidden MARKER.
+- separate: the agent has its own account (e.g. a group service account), so anything
+  that account wrote is the agent's. Its writing still ends with the hidden MARKER,
+  which also keeps notes from an earlier shared-mode run recognisable.
+Functions take `agent_user`: the agent's username in separate mode, None in shared mode.
 """
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
@@ -15,12 +20,12 @@ AGENT_PREFIX = "AGENT COMMENT"
 PREFIX = "agent::"
 AGENT_LABELS = [
     "proposed", "request", "planning", "plan-review", "approved",
-    "implementing", "in-review", "revising", "blocked",
+    "implementing", "in-review", "revising", "blocked", "split",
 ]
 # If an item carries more than one agent:: label (possible where scoped labels
 # aren't exclusive), the one a person is most likely to have just set wins.
 LABEL_PRECEDENCE = [
-    "approved", "request", "in-review", "blocked",
+    "approved", "request", "in-review", "blocked", "split",
     "planning", "implementing", "revising", "plan-review", "proposed",
 ]
 RUNNING = {"plan": "planning", "revise": "planning", "implement": "implementing", "feedback": "revising"}
@@ -63,11 +68,15 @@ def agent_label(labels):
     return None
 
 
-def label_setter(events, label):
-    """Username of whoever most recently added agent::<label>, or None."""
+def label_setter(events, label, ignore=None):
+    """Username of whoever most recently added agent::<label>, or None. Adds by `ignore`
+    (the agent's own account) are skipped: startup recovery re-adds agent::approved with
+    the agent's token, and the approver who set it before must still count."""
     latest = None
     for ev in events or []:
         if ev.get("action") != "add":
+            continue
+        if ignore and (ev.get("user") or {}).get("username") == ignore:
             continue
         if ((ev.get("label") or {}).get("name")) != PREFIX + label:
             continue
@@ -87,18 +96,19 @@ def normalize_note(raw):
     }
 
 
-def normalize(kind, raw, notes=None, events=None):
+def normalize(kind, raw, notes=None, events=None, agent_user=None):
     label = agent_label(raw.get("labels"))
     return {
         "kind": kind,
         "iid": raw["iid"],
         "title": raw.get("title") or "",
+        "author": (raw.get("author") or {}).get("username"),
         "label": label,
         "created_at": raw["created_at"],
         "description": raw.get("description") or "",
         "source_branch": raw.get("source_branch"),
         "notes": [normalize_note(n) for n in notes or []],
-        "label_setter": label_setter(events, label) if label else None,
+        "label_setter": label_setter(events, label, ignore=agent_user) if label else None,
     }
 
 
@@ -113,11 +123,16 @@ def is_agent_text(text):
     return MARKER in (text or "") or has_prefix(text)
 
 
-def agent_text(body):
-    """body with the visible prefix line first and the hidden marker last, each added
-    only if missing."""
+def is_agent_note(note, agent_user=None):
+    """Written by the agent: marked text, or (separate mode) authored by its account."""
+    return is_agent_text(note["body"]) or bool(agent_user and note["author"] == agent_user)
+
+
+def agent_text(body, prefix=True):
+    """body with the visible prefix line first (shared mode only) and the hidden marker
+    last, each added only if missing."""
     body = (body or "").strip()
-    if not has_prefix(body):
+    if prefix and not has_prefix(body):
         body = AGENT_PREFIX + "\n\n" + body
     if MARKER not in body:
         body = body.rstrip() + "\n\n" + MARKER
@@ -128,22 +143,28 @@ def is_fully_marked(text):
     return has_prefix(text) and MARKER in (text or "")
 
 
-def new_approver_comment(item, approvers):
-    """True if an approver wrote an unmarked note after the agent's latest note."""
-    agent_times = [parse_ts(n["created_at"]) for n in item["notes"] if is_agent_text(n["body"])]
+def new_approver_comment(item, approvers, agent_user=None):
+    """True if an approver wrote a note that isn't the agent's after the agent's latest note."""
+    agent_times = [parse_ts(n["created_at"]) for n in item["notes"] if is_agent_note(n, agent_user)]
     last_agent = max(agent_times) if agent_times else None
     for n in item["notes"]:
-        if is_agent_text(n["body"]) or n["author"] not in approvers:
+        if is_agent_note(n, agent_user) or n["author"] not in approvers:
             continue
         if last_agent is None or parse_ts(n["created_at"]) > last_agent:
             return True
     return False
 
 
+def agent_user(cfg):
+    """The agent's username when it has its own account (separate mode), else None."""
+    return cfg.get("_user") if cfg.get("_identity") == "separate" else None
+
+
 def decide(items, cfg):
     """Next action for one tick, or None. Label fixes first, then jobs by priority,
     oldest item first."""
     approvers = set(cfg["approvers"])
+    user = agent_user(cfg)
     reverts = []
     jobs = {k: [] for k in PRIORITY}
     for it in items:
@@ -151,7 +172,7 @@ def decide(items, cfg):
         if it["kind"] == "issue":
             if lab == "request":
                 jobs["plan"].append(it)
-            elif lab == "plan-review" and new_approver_comment(it, approvers):
+            elif lab == "plan-review" and new_approver_comment(it, approvers, user):
                 jobs["revise"].append(it)
             elif lab == "approved":
                 if it.get("label_setter") in approvers:
@@ -159,7 +180,8 @@ def decide(items, cfg):
                 else:
                     reverts.append(it)
         elif it["kind"] == "mr":
-            if lab == "in-review" and is_agent_text(it["description"]) and new_approver_comment(it, approvers):
+            ours = is_agent_text(it["description"]) or bool(user and it.get("author") == user)
+            if lab == "in-review" and ours and new_approver_comment(it, approvers, user):
                 jobs["feedback"].append(it)
     if reverts:
         return Action("revert_approved", _oldest(reverts), "plan-review")
@@ -205,6 +227,12 @@ def result_label(kind, outcome):
         return "plan-review", None
     if kind in ("implement", "feedback") and status == "ok":
         return "in-review", None
+    if kind == "implement" and status == "split" and _issue_list(outcome):
+        refs = ", ".join("#%s" % i for i in _issue_list(outcome))
+        return "split", (
+            "Split into %s, labelled `agent::proposed`. Relabel each `agent::request` when you want "
+            "it planned (suggested order above). Close this issue when you're happy with the split."
+            % refs)
     if kind == "implement" and status == "needs_replan":
         return "plan-review", "The plan needs another version before it can be built:\n\n" + (summary or "(no reason given)")
     retry = "`agent::in-review`" if kind == "feedback" else "`agent::request`"
@@ -214,6 +242,11 @@ def result_label(kind, outcome):
         "The agent's **%s** job failed and needs a person.\n\n%s\n\nTo retry, relabel this %s."
         % (kind, summary or "(no reason given)", retry)
     )
+
+
+def _issue_list(outcome):
+    issues = outcome.get("issues")
+    return [i for i in issues if isinstance(i, int)] if isinstance(issues, list) else []
 
 
 def notes_to_fix(notes, user, known_ids, since, until, slack_seconds=60):

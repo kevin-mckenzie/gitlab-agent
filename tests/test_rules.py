@@ -1,4 +1,4 @@
-"""One test per row of the plan's rules table, plus the single-identity marker rules."""
+"""One test per row of the plan's rules table, plus the shared- and separate-identity rules."""
 import json
 import unittest
 from pathlib import Path
@@ -107,12 +107,71 @@ class DecideTest(unittest.TestCase):
         self.assertIsNone(rules.decide(items, CFG))
 
 
+SEP = {"approvers": ["alice", "teammate"], "_user": "agent-bot", "_identity": "separate"}
+
+
+class SeparateIdentityTest(unittest.TestCase):
+    """The agent has its own account: its notes are told apart by author too."""
+
+    def test_unmarked_bot_note_newest_does_nothing(self):
+        notes = [note(1, "agent-bot", "2026-12-02T10:00:00Z", "Plan v1"),
+                 note(2, "alice", "2026-12-02T11:00:00Z", "Please also handle X"),
+                 note(3, "agent-bot", "2026-12-02T12:00:00Z", "Plan v2")]
+        self.assertIsNone(rules.decide([issue(1, "plan-review", notes=notes)], SEP))
+
+    def test_approver_note_after_bot_note_runs_revise(self):
+        notes = [note(1, "agent-bot", "2026-12-02T10:00:00Z", "Plan v1"),
+                 note(2, "alice", "2026-12-02T11:00:00Z", "Please also handle X")]
+        self.assertEqual(rules.decide([issue(1, "plan-review", notes=notes)], SEP).kind, "revise")
+
+    def test_author_check_is_what_spots_an_unmarked_bot_note(self):
+        notes = [rules.normalize_note(n) for n in [note(1, "agent-bot", "2026-12-02T10:00:00Z", "Plan v1"),
+                                                   note(2, "alice", "2026-12-02T09:00:00Z", "older ask")]]
+        self.assertFalse(rules.new_approver_comment({"notes": notes}, {"alice"}, agent_user="agent-bot"))
+        self.assertTrue(rules.new_approver_comment({"notes": notes}, {"alice"}))
+
+    def test_bot_authored_mr_without_marker_is_handled(self):
+        raw = {"iid": 9, "title": "MR", "labels": ["agent::in-review"], "created_at": "2026-12-01T10:00:00Z",
+               "description": "Summary", "source_branch": "agent/1-x", "author": {"username": "agent-bot"}}
+        item = rules.normalize("mr", raw, [note(5, "alice", "2026-12-03T10:00:00Z", "fix")])
+        self.assertEqual(rules.decide([item], SEP).kind, "feedback")
+        self.assertIsNone(rules.decide([item], CFG))  # shared mode needs the marker
+
+    def test_someone_elses_unmarked_mr_is_ignored(self):
+        item = mr(9, "in-review", [note(5, "alice", "2026-12-03T10:00:00Z", "fix")], marked=False)
+        self.assertIsNone(rules.decide([item], SEP))
+
+    def test_recovery_readd_by_bot_keeps_the_approvers_approval(self):
+        events = [approved_event("alice", "2026-12-02T10:00:00Z"),
+                  approved_event("agent-bot", "2026-12-02T12:00:00Z")]
+        raw = {"iid": 1, "title": "T", "labels": ["agent::approved"], "created_at": "2026-12-01T10:00:00Z"}
+        it = rules.normalize("issue", raw, None, events, agent_user="agent-bot")
+        self.assertEqual(it["label_setter"], "alice")
+        self.assertEqual(rules.decide([it], SEP).kind, "implement")
+
+    def test_approved_only_by_bot_is_reverted(self):
+        raw = {"iid": 1, "title": "T", "labels": ["agent::approved"], "created_at": "2026-12-01T10:00:00Z"}
+        it = rules.normalize("issue", raw, None, [approved_event("agent-bot")], agent_user="agent-bot")
+        self.assertIsNone(it["label_setter"])
+        self.assertEqual(rules.decide([it], SEP).kind, "revert_approved")
+
+    def test_agent_text_without_prefix(self):
+        body = rules.agent_text("Plan v1", prefix=False)
+        self.assertEqual(body, "Plan v1\n\n" + MARKER)
+        self.assertEqual(rules.agent_text(body, prefix=False), body)
+
+
 class LabelTest(unittest.TestCase):
     def test_precedence_when_labels_not_exclusive(self):
         self.assertEqual(rules.agent_label(["agent::plan-review", "agent::approved"]), "approved")
         self.assertEqual(rules.agent_label(["agent::blocked", "agent::request"]), "request")
         self.assertEqual(rules.agent_label(["agent::blocked", "agent::in-review"]), "in-review")
         self.assertIsNone(rules.agent_label(["bug"]))
+        self.assertEqual(rules.agent_label(["agent::plan-review", "agent::split"]), "split")
+        self.assertEqual(rules.agent_label(["agent::split", "agent::request"]), "request")
+
+    def test_split_items_are_left_alone(self):
+        self.assertIsNone(rules.decide([issue(1, "split")], CFG))
 
 
 class RecoverTest(unittest.TestCase):
@@ -133,6 +192,14 @@ class ResultLabelTest(unittest.TestCase):
         label, comment = rules.result_label("implement", {"status": "ok"})
         self.assertEqual(label, "blocked")
         self.assertIn("no MR number", comment)
+
+    def test_implement_split(self):
+        label, comment = rules.result_label("implement", {"status": "split", "issues": [11, 12]})
+        self.assertEqual(label, "split")
+        self.assertIn("#11, #12", comment)
+        self.assertIn("Close this issue", comment)
+        self.assertEqual(rules.result_label("implement", {"status": "split"})[0], "blocked")
+        self.assertEqual(rules.result_label("plan", {"status": "split", "issues": [11]})[0], "blocked")
 
     def test_needs_replan(self):
         label, comment = rules.result_label("implement", {"status": "needs_replan", "summary": "API differs"})
