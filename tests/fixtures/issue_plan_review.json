@@ -1,0 +1,19 @@
+{
+  "issue": {
+    "id": 1001, "iid": 12, "project_id": 42, "title": "Add DELETE command",
+    "description": "Clients should be able to delete files.", "state": "opened",
+    "created_at": "2026-12-01T09:00:00.000Z", "updated_at": "2026-12-02T11:00:00.000Z",
+    "labels": ["agent::plan-review", "enhancement"],
+    "author": {"id": 7, "username": "alice", "name": "Alice"}
+  },
+  "notes": [
+    {"id": 501, "body": "## Plan v1\n\nGoal: ...\n\n<!-- gitlab-agent -->", "system": false,
+     "author": {"id": 7, "username": "alice"}, "created_at": "2026-12-02T10:00:00.000Z"},
+    {"id": 502, "body": "Also reject deleting directories.", "system": false,
+     "author": {"id": 7, "username": "alice"}, "created_at": "2026-12-02T11:00:00.000Z"}
+  ],
+  "label_events": [
+    {"id": 9, "action": "add", "created_at": "2026-12-02T10:00:01.000Z",
+     "label": {"id": 3, "name": "agent::plan-review"}, "user": {"username": "alice"}}
+  ]
+}

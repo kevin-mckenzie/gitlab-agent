@@ -1,0 +1,14 @@
+{
+  "env": {
+    "DISABLE_AUTOUPDATER": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_TELEMETRY": "1"
+  },
+  "skipWebFetchPreflight": true,
+  "permissions": {"deny": ["WebFetch", "WebSearch"]},
+  "hooks": {
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_CONFIG_DIR/hooks/require-outcome.py\""}]}
+    ]
+  }
+}

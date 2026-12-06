@@ -1,0 +1,16 @@
+[Unit]
+Description=GitLab agent poller for %i
+After=network-online.target
+
+[Service]
+Type=simple
+# Set by `make install` to the checkout of this repo.
+WorkingDirectory=@INSTALL_DIR@
+EnvironmentFile=%h/.config/gitlab-agent/%i.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -m agent.poller --config %h/.config/gitlab-agent/%i.json
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
