@@ -10,6 +10,8 @@ A poller watches one GitLab project and runs headless Claude Code (`claude -p`) 
 
 Problems the agent notices along the way become `agent::proposed` issues. Relabel one `agent::request` to have it picked up.
 
+**New here? Start with the [quick start](docs/QUICKSTART.md)**, a step-by-step walkthrough from config to a running service.
+
 Design doc: "GitLab agent POC: implementation plan". Anything that could not be checked on the build machine is listed in [NETWORK-NOTES.md](NETWORK-NOTES.md).
 
 ## Layout
