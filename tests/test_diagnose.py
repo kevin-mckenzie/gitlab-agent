@@ -30,10 +30,10 @@ class TranscriptTest(unittest.TestCase):
     def test_find_transcript_without_session_id(self):
         """A job killed on timeout has no session id: fall back to the job's project folder."""
         home = Path(tempfile.mkdtemp())
-        folder = home / "projects" / "-w-jobs-20261206-143757-plan-4-repo"
+        folder = home / "projects" / "-w-jobs-20261206-143757-issue-4-repo"
         folder.mkdir(parents=True)
         (folder / "s1.jsonl").write_text("")
-        found = diagnose.find_transcript(str(home), None, "/w/jobs/20261206-143757-plan-4")
+        found = diagnose.find_transcript(str(home), None, "/w/jobs/20261206-143757-issue-4")
         self.assertEqual(found, folder / "s1.jsonl")
         self.assertIsNone(diagnose.find_transcript(str(home), None, "/w/jobs/other-job"))
 
@@ -44,8 +44,11 @@ class OutcomeTest(unittest.TestCase):
         self.assertEqual(diagnose.read_outcome(d), (None, None))
         (d / "outcome.json").write_text("{bad")
         self.assertIn("not valid JSON", diagnose.read_outcome(d)[1])
-        (d / "outcome.json").write_text('{"status": "ok"}')
-        self.assertEqual(diagnose.read_outcome(d), ({"status": "ok"}, None))
+        for status in ("ok", "waiting", "no_reply"):
+            (d / "outcome.json").write_text('{"status": "%s"}' % status)
+            self.assertEqual(diagnose.read_outcome(d), ({"status": status}, None))
+        (d / "outcome.json").write_text('{"status": "needs_info"}')
+        self.assertIn("status is", diagnose.read_outcome(d)[1])
         (d / "outcome.json").write_text('{"status": "split", "issues": [11, 12]}')
         self.assertEqual(diagnose.read_outcome(d)[0]["issues"], [11, 12])
         for bad in ('{"status": "split"}', '{"status": "split", "issues": []}',
@@ -95,33 +98,33 @@ def facts(**kw):
 class FormatTest(unittest.TestCase):
     def test_every_reason_formats(self):
         for reason in diagnose.REASONS:
-            text = diagnose.format_comment("plan", facts(reason=reason, detail="boom"))
+            text = diagnose.format_comment(facts(reason=reason, detail="boom"), "claude-bot")
             self.assertNotIn("{", text.split("\n")[0], reason)
             self.assertIn("**To retry:**", text)
 
     def test_full_comment(self):
-        text = diagnose.format_comment("implement", facts(
+        text = diagnose.format_comment(facts(
             steps=["Skill code-review", "Skill security-review"],
             last_message="# Security review: no vulnerabilities found",
             denied=["Bash python -m pytest -q"],
             unpushed={"branch": "agent/2-x", "commits": ["b3d9737 Validate names"], "dirty": True,
-                      "branch_on_origin": False}))
-        self.assertIn("**implement** job did not finish", text)
+                      "branch_on_origin": False}), "claude-bot")
+        self.assertIn("This request didn't finish: the agent ended its session", text)
         self.assertIn("3 reminder(s)", text)
         self.assertIn("2. `Skill security-review`", text)
         self.assertIn("1 commit(s) on `agent/2-x` were not pushed and uncommitted changes", text)
         self.assertIn("`/w/jobs/j/repo`", text)
         self.assertIn("`Bash python -m pytest -q`", text)
         self.assertIn("<details><summary>The agent's last message</summary>", text)
-        self.assertIn("Set `agent::approved` to retry the build", text)
+        self.assertIn("Mention @claude-bot again in this thread to retry", text)
         self.assertIn("Job: 28 turns, $0.32, 1m17s.", text)
 
-    def test_retry_hints(self):
-        self.assertIn("agent::request", diagnose.retry_hint("plan"))
-        self.assertIn("agent::in-review", diagnose.retry_hint("feedback"))
+    def test_retry_hint(self):
+        self.assertIn("@claude-bot", diagnose.retry_hint("claude-bot"))
+        self.assertIn("Mention me again", diagnose.retry_hint())
 
     def test_long_message_truncated_and_backticks_safe(self):
-        text = diagnose.format_comment("plan", facts(last_message="x" * 5000, steps=["Bash echo `hi`"]))
+        text = diagnose.format_comment(facts(last_message="x" * 5000, steps=["Bash echo `hi`"]))
         self.assertIn("(truncated)", text)
         self.assertIn("`Bash echo 'hi'`", text)
 

@@ -43,10 +43,13 @@ class ApiTest(unittest.TestCase):
 
     def test_retries_429_then_succeeds(self):
         gl, run, sleeps = make((1, "", "glab: HTTP 429"), (1, "", "glab: HTTP 502"), (0, "[]", ""))
-        self.assertEqual(gl.list_items("issue", "agent::request"), [])
+        self.assertEqual(gl.todos(), [])
         self.assertEqual(len(run.calls), 3)
         self.assertEqual(sleeps, [2, 4])
-        self.assertIn("labels=agent%3A%3Arequest", run.calls[0][0][2])
+        path = run.calls[0][0][2]
+        self.assertTrue(path.startswith("todos?"))
+        self.assertIn("project_id=42", path)
+        self.assertIn("state=pending", path)
         self.assertIn("--paginate", run.calls[0][0])
 
     def test_no_retry_on_404(self):
@@ -54,8 +57,7 @@ class ApiTest(unittest.TestCase):
         with self.assertRaises(GlabError) as ctx:
             gl.get_item("issue", 3)
         self.assertEqual(ctx.exception.status, 404)
-        self.assertEqual(len(run.calls), 1)
-        self.assertEqual(sleeps, [])
+        self.assertEqual((len(run.calls), sleeps), (1, []))
 
     def test_gives_up_after_retries(self):
         gl, run, _ = make(*[(1, "", "glab: HTTP 503")] * 5)
@@ -63,33 +65,41 @@ class ApiTest(unittest.TestCase):
             gl.current_user()
         self.assertEqual(len(run.calls), 5)
 
-    def test_set_label_removes_other_agent_labels(self):
-        gl, run, _ = make((0, "{}", ""))
-        gl.set_label("mr", 5, "in-review")
-        cmd = run.calls[0][0]
-        self.assertEqual(cmd[2], "projects/42/merge_requests/5")
-        self.assertIn("add_labels=agent::in-review", cmd)
-        removed = [a for a in cmd if a.startswith("remove_labels=")][0]
-        self.assertIn("agent::revising", removed)
-        self.assertNotIn("agent::in-review", removed)
-
-    def test_comment_adds_marker_once(self):
+    def test_comment_and_reply_add_marker_once(self):
         gl, run, _ = make((0, "{}", ""), (0, "{}", ""))
         gl.comment("issue", 1, "hello")
-        gl.comment("issue", 1, "already\n" + MARKER)
+        gl.reply("mr", 2, "abc", "already\n" + MARKER)
+        self.assertEqual(run.calls[0][0][2], "projects/42/issues/1/notes")
+        self.assertEqual(run.calls[1][0][2], "projects/42/merge_requests/2/discussions/abc/notes")
         bodies = [[a for a in c[0] if a.startswith("body=")][0] for c in run.calls]
-        self.assertTrue(bodies[0].startswith("body=AGENT COMMENT\n\nhello"))
-        self.assertTrue(bodies[0].endswith(MARKER))
+        self.assertEqual(bodies[0], "body=hello\n\n" + MARKER)
         self.assertEqual(bodies[1].count(MARKER), 1)
-        self.assertEqual(bodies[1].count("AGENT COMMENT"), 1)
 
-    def test_notes_drop_system(self):
-        gl, _, _ = make((0, '[{"id":1,"system":true},{"id":2,"system":false}]', ""))
-        self.assertEqual([n["id"] for n in gl.notes("issue", 1)], [2])
+    def test_list_updated_and_discussions(self):
+        gl, run, _ = make((0, "[]", ""), (0, "[]", ""))
+        gl.list_updated("mr", "2026-12-06T12:00:00+00:00")
+        gl.discussions("issue", 3)
+        self.assertIn("projects/42/merge_requests?updated_after=2026-12-06T12%3A00%3A00%2B00%3A00",
+                      run.calls[0][0][2])
+        self.assertTrue(run.calls[1][0][2].startswith("projects/42/issues/3/discussions"))
 
-    def test_create_label_ignores_conflict(self):
-        gl, _, _ = make((1, "", "glab: HTTP 409"))
-        self.assertIsNone(gl.create_label("agent::request", "#fff", "x"))
+    def test_access_level(self):
+        gl, run, _ = make((0, '{"access_level": 40}', ""), (1, "", "glab: HTTP 404"))
+        self.assertEqual(gl.access_level(7), 40)
+        self.assertEqual(run.calls[0][0][2], "projects/42/members/all/7")
+        self.assertEqual(gl.access_level(8), 0)
+
+    def test_award_emoji_ignores_already_awarded(self):
+        gl, run, _ = make((0, "{}", ""), (1, "", "glab: HTTP 404"))
+        gl.award_emoji("mr", 2, 55)
+        self.assertEqual(run.calls[0][0][2], "projects/42/merge_requests/2/notes/55/award_emoji")
+        self.assertIn("name=eyes", run.calls[0][0])
+        self.assertIsNone(gl.award_emoji("issue", 1))
+
+    def test_mark_todo_done(self):
+        gl, run, _ = make((0, "{}", ""))
+        gl.mark_todo_done(9)
+        self.assertEqual(run.calls[0][0][2:5], ["todos/9/mark_as_done", "-X", "POST"])
 
 
 if __name__ == "__main__":

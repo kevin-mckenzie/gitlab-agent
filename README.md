@@ -1,29 +1,30 @@
-# GitLab agent (POC)
+# GitLab agent: Claude as a teammate
 
-A poller watches one GitLab project and runs headless Claude Code (`claude -p`) for each step of an issue's life, so the team works only in GitLab:
+A poller gives headless Claude Code (`claude -p`) its own GitLab account and lets the team work with it the way they work with a remote colleague who has Developer access. Mention it anywhere, assign it an issue, ask it for a review, or reply in its threads, and it answers in place:
 
-1. Anyone labels an issue `agent::request`.
-2. The agent posts a plan on the issue and waits (`agent::plan-review`). If the issue is too big or bundles unrelated requests, it proposes splitting it into smaller issues instead.
-3. An approver sets `agent::approved`, or comments to get a revised plan.
-4. The agent builds it on a branch, runs scoped tests, `/simplify`, `/code-review --fix`, `/security-review`, optionally a second-opinion review on a separate model (`reviewer_model`), then the full test suite once, opens an MR and requests review (`agent::in-review`).
-5. You comment on the MR (the agent pushes fixes and replies in the threads) or merge it.
+- `@claude-bot why does the retry loop give up after 3 tries?` in a comment gets an answer in that thread, with `path:line` references.
+- `@claude-bot is this safe?` on a line of an MR diff gets a reply in that diff thread.
+- `@claude-bot please fix the flaky test in tests/test_sync.py` gets a branch, a tested fix and an MR (or a plan first, if the change is big).
+- Assigning an issue to the bot gets a plan (or questions, or a proposal to split the issue). Replies revise it, and "go" from a developer gets it built.
+- Requesting a review from the bot gets inline comments and a summary.
+- Assigning an MR to the bot gets the open threads addressed and the pipeline fixed.
+- Comments on the bot's own MRs, failed pipelines and merge conflicts on them get handled, the way an author would.
 
-An approved split proposal becomes `agent::proposed` child issues linked to the original, which gets `agent::split`; you close it. Problems the agent notices along the way also become `agent::proposed` issues. Relabel one `agent::request` to have it picked up.
+It never merges or approves, and it doesn't (yet) go looking for work on its own: everything starts with a person.
 
-**New here? Start with the [quick start](docs/QUICKSTART.md)**, a step-by-step walkthrough from config to a running service.
-
-Design doc: "GitLab agent POC: implementation plan". Anything that could not be checked on the build machine is listed in [NETWORK-NOTES.md](NETWORK-NOTES.md).
+**New here? Start with the [quick start](docs/QUICKSTART.md)**, a step-by-step walkthrough from config to a running service. Anything that could not be checked on the build machine is listed in [NETWORK-NOTES.md](NETWORK-NOTES.md).
 
 ## Layout
 
 ```
 agent/glab.py        runs `glab api`, parses JSON, retries on 429/5xx
-agent/rules.py       pure decide(items, cfg) -> next action; unit tested
-agent/poller.py      loop, job runner, label changes, startup recovery, setup commands
-agent/diagnose.py    explains failed jobs: facts from the job dir, the blocked comment
-prompts/             plan.md, revise.md, implement.md, feedback.md (one per job)
-claude-home/         CLAUDE.md.tmpl (rendered per job), settings.json, skills/, hooks/require-outcome.py (Stop hook),
-                     agents/reviewer.md (fallback)
+agent/rules.py       pure: To-Do items and comments -> requests, grouping, scheduling; unit tested
+agent/context.py     pure: renders request.md (who asked what, where, how to reply, the conversation)
+agent/poller.py      loop, scheduler (worker pool), job runner, replies, state file, setup commands
+agent/diagnose.py    explains failed jobs: facts from the job dir, the failure reply
+prompts/respond.md   the one job prompt
+claude-home/         CLAUDE.md.tmpl (the agent's persona and rules, rendered per job), settings.json,
+                     skills/, hooks/require-outcome.py (Stop hook), agents/reviewer.md
 config/project.example.json
 systemd/gitlab-agent@.service
 tests/               unit tests; fake glab/claude, never a real model or GitLab
@@ -31,50 +32,41 @@ tests/               unit tests; fake glab/claude, never a real model or GitLab
 
 Python 3.9+ standard library only, plus the `glab` CLI and `git` 2.31+.
 
-## How it decides
+## How it finds work
 
-Each agent issue or MR carries one `agent::` label: `proposed`, `request`, `planning`, `plan-review`, `approved`, `implementing`, `in-review`, `revising`, `blocked`, `split`. People set `request` and `approved`; the poller sets the rest. GitLab labels and comments are the only state.
+Every `poll_interval_seconds` the poller:
 
-Every `poll_interval_seconds` the poller picks at most one job (feedback > implement > revise > plan, oldest first) and runs it to completion:
+1. Reads the agent's pending **To-Do items** on the project (`GET /todos`): mentions, assignments, review requests, and pipeline/merge events on its own MRs.
+2. **Scans conversations**: issues and MRs updated since the last scan, for comments that need it but create no To-Do item. These are replies in a thread the agent posted in, and any comment on an item it's assigned to, authored or reviews (no @ needed, as with a human colleague). This scan also catches @mentions, in case a To-Do item is missing.
+3. Keeps only requests from **directors**: project members at or above `min_access_level` (default Developer), not the agent itself and not `ignore_users`. A mention by anyone else gets one polite reply saying who can ask, and nothing else happens.
+4. Groups the requests by issue or MR. Each group becomes one job that handles all of them, and the poller reacts 👀 on each request note as the job starts.
+5. Starts jobs, oldest request first, up to `max_concurrent_jobs` at a time and **one per issue or MR**. New comments on a busy item wait for its next job. An item that already ran `max_jobs_per_item_per_hour` jobs waits, which stops reply loops.
 
-| The poller sees | It does |
-|---|---|
-| issue `request` | `planning`, run **plan**, then `plan-review` |
-| issue `plan-review` with a new approver comment | `planning`, run **revise**, then `plan-review` |
-| issue `approved`, label set by an approver | `implementing`, run **implement**, then `in-review` on the issue and the MR |
-| issue `approved`, label set by anyone else | back to `plan-review`, with a comment naming who can approve |
-| MR `in-review` with a new approver comment | MR `revising`, run **feedback**, then `in-review` |
-| implement reports `needs_replan` | `plan-review`, with the agent's explanation |
-| the approved plan was a split proposal | implement files the child issues instead (`agent::proposed`, linked), then the issue gets `split` with a comment listing them; you close it |
-| a job fails or times out | `blocked`, with a diagnosis comment (see below) |
-| a job hits a rate limit | wait `rate_limit_cooldown_seconds`, resume the session; up to 5 tries |
-| at startup, an item in `planning` / `implementing` / `revising` | set back to `request` / `approved` / `in-review` so it runs again |
+| Request (from a director) | Job mode | What the agent does |
+|---|---|---|
+| @mention in a description, comment or diff thread | full | Works out the intent: answer, research, plan, build, change an MR. Replies in that thread |
+| Issue assigned to the agent | **read-only** | Posts a plan (or questions, or a split proposal) and waits |
+| Comment on an issue assigned to it, or a reply in its thread | full | Revises the plan or answers; builds once a developer approves the latest plan |
+| Review requested from the agent | **read-only** | Inline comments on the diff and a summary; never approves |
+| MR assigned to the agent | full | Takes it over: unresolved threads, failing pipeline, conflicts |
+| Comment or submitted review on an MR it authored, is assigned to or reviews | full | Pushes fixes and replies in each thread, or answers |
+| Pipeline failed or MR unmergeable, on an MR it authored or is assigned to | full | Fixes the cause (or explains why it's flaky) and pushes |
 
-### GitLab identity: the agent's own account, or yours
+**Read-only** jobs run with the plan tool set: no repo edits, no commits, no push. That enforces "an assignment gets a plan first". In full jobs, the agent decides with `plan_first`: `judgement` (default) does small, clear requests directly and plans large or ambiguous ones first; `always` plans every new piece of work first. Approval is a comment from a developer other than the agent ("go", "lgtm, build it") newer than its latest plan.
 
-`GITLAB_TOKEN` decides who the agent is on GitLab. Two setups work:
+**Every request gets an answer.** The agent replies in the request's thread itself. If it finishes without having posted anything, the poller posts its summary there. If the job fails, the poller posts a diagnosis there (see below). An outcome of `no_reply` (for "thanks"-type notes, which the agent may react to with an emoji) posts nothing.
 
-- **The agent's own account (recommended)**: a group service account, or any user that isn't in `approvers`. Its comments, MRs and commits carry its own name, and approvers can approve its MRs (GitLab's "prevent author approval" stops you approving MRs your own token opened). Creating one is in the [quick start](docs/QUICKSTART.md#1b-the-agents-gitlab-account).
-- **Your own account** (the fallback): your own personal access token, with you in `approvers`. The agent's comments then have the same author as yours.
+### State
 
-The poller works out which one it has at startup, from the `identity` config field (default `auto`):
+GitLab is the source of truth: To-Do items stay pending until their job finishes, and the conversation is the agent's memory. A small `work_dir/state.json` holds watermarks only: when the last scan ran, and per item the newest request a job handled, plus items to look at again. If the file is lost, the poller starts watching from *now*: old comments are never answered retroactively, but pending To-Do items still run. If the poller stops mid-job, the job's To-Do items stay pending and it runs again after a restart. The skills continue from an existing branch or MR.
 
-| `identity` | Mode |
-|---|---|
-| `auto` | **shared** if the token's user is in `approvers`, else **separate** |
-| `shared` | always shared |
-| `separate` | always separate; refuses to start if the token's user is an approver, since their comments couldn't be told from the agent's |
+## The agent's GitLab account
 
-The `started` log line shows the result, e.g. `"user": "agent-bot", "identity": "separate"`.
+The agent needs **its own account**, such as a group service account with the Developer role. GitLab doesn't create To-Do items for mentions of yourself, so a person's own token can't work. Its comments, MRs and commits carry its own name (commit name and email come from GitLab's `/user`, falling back to `<username>@noreply.<host>`), and people can approve its MRs. Everything it writes also ends with a hidden `<!-- gitlab-agent -->` marker. Set `agent_username` in the config so the poller refuses to start with the wrong token.
 
-**Separate mode.** Anything the token's user writes is the agent's. Its writing also ends with a hidden marker, `<!-- gitlab-agent -->`, so it can be recognised after a switch between modes, but it has no visible label. A **new approver comment** is a comment by someone in `approvers` that is newer than the agent's latest comment. MRs the agent opened, or that carry the marker, are handled. Commits are authored by the agent's account: the name, and the commit email (falling back to `<username>@noreply.<host>`), come from GitLab's `/user`.
+Creating the account is in the [quick start](docs/QUICKSTART.md#1b-the-agents-gitlab-account).
 
-**Shared mode.** Everything the agent or poller writes on GitLab (comments, thread replies, MR descriptions, follow-up issues) **starts with the line `AGENT COMMENT`** and ends with the marker:
-
-- A **new approver comment** is a comment *without* either label, by someone in `approvers`, newer than the latest agent comment.
-- Only MRs whose description carries the label are handled.
-- Commits use your Linux user's git identity.
-- Safety net: after each job the poller adds the missing parts of the label to anything your account posted *during* the job (comments on the item and its MR, the MR description, new `agent::proposed` issues). Comments from before the job started are never touched. Side effect: a comment *you* post on the same item while its job is running is labelled as the agent's and won't trigger anything; post it again after the job finishes. The VM's clock must be NTP-synced, since the job window is compared with GitLab's timestamps.
+**Upgrading from the label workflow:** the `agent::*` labels, `approvers`, `identity` and `setup-labels` are gone (old config keys are ignored, with a log line). Delete the labels from the project when you like. `max_turns` and `timeout_minutes` are now keyed `read` / `write`.
 
 ## Install
 
@@ -86,82 +78,91 @@ On the VM, as your own user:
    - `<project>.json`: copy `config/project.example.json` and fill it in (fields below).
    - `<project>.env` (mode 0600):
      ```
-     GITLAB_TOKEN=glpat-...
+     GITLAB_TOKEN=glpat-...        # the agent account's token: api + write_repository scopes
      CLAUDE_CODE_OAUTH_TOKEN=...   # or whatever model env works on your network
      ```
-     `GITLAB_TOKEN` is the agent's service account's token, or your own (see [GitLab identity](#gitlab-identity-the-agents-own-account-or-yours)). It needs the `api` and `write_repository` scopes and at least the Developer role on the project.
-4. **Labels**: `set -a; . ~/.config/gitlab-agent/<project>.env; set +a; python3 -m agent.poller --config ~/.config/gitlab-agent/<project>.json setup-labels`. Re-run it after an upgrade that adds a label (such as `agent::split`); labels that already exist are skipped.
-5. **Agent Claude config**: `make install` writes the systemd unit and copies `claude-home/` into `~/.config/gitlab-agent/claude/` (the poller sets `CLAUDE_CONFIG_DIR` to it, so your own Claude Code sessions are unaffected). If the model endpoint needs env vars (base URL, CA certs), add them to that directory's `settings.json` under `env`; `install-home` keeps them on re-install. The directory starts without a login: use a token in the `.env` (`claude setup-token`) or run `CLAUDE_CONFIG_DIR=~/.config/gitlab-agent/claude claude` once and `/login`.
-6. **Start**:
+4. **Agent Claude config**: `make install` writes the systemd unit and copies `claude-home/` into `~/.config/gitlab-agent/claude/` (the poller sets `CLAUDE_CONFIG_DIR` to it, so your own Claude Code sessions are unaffected). If the model endpoint needs env vars (base URL, CA certs), add them to that directory's `settings.json` under `env`; `install-home` keeps them on re-install.
+5. **Start**:
    ```
    loginctl enable-linger $USER          # once, so it keeps running after you log out
    systemctl --user enable --now gitlab-agent@<project>
    journalctl --user -u gitlab-agent@<project> -f
    ```
 
-Try it by hand first: `python3 -m agent.poller --config ... --once --dry-run` prints the action a tick would take; `--once` runs one tick for real.
+Try it by hand first: `python3 -m agent.poller --config ... --once --dry-run` logs the jobs a tick would start (`would_run`) without writing anything. `--once` runs one tick for real and waits for its jobs.
 
 ## Config fields
 
 | Field | Meaning |
 |---|---|
 | `gitlab_url`, `ca_bundle` | GitLab base URL; CA bundle for glab (`SSL_CERT_FILE`), or null |
-| `project_id`, `project_path`, `default_branch` | The project |
-| `approvers` | Usernames whose comments and `approved` labels count |
-| `identity` | `auto` (default), `shared` or `separate`: whether the token is an approver's own or the agent's (see [GitLab identity](#gitlab-identity-the-agents-own-account-or-yours)) |
-| `branch_prefix` | Agent branches are `<prefix><iid>-<slug>` |
-| `work_dir` | Job dirs go in `work_dir/jobs/<timestamp>-<kind>-<iid>/` (prompt, clone, `claude.json`, `outcome.json`) |
+| `project_id`, `project_path`, `default_branch` | The project (`project_id` numeric: the To-Do API filters by it) |
+| `agent_username` | Optional: the agent account's username; startup fails if the token is someone else's |
+| `min_access_level` | Default 30 (Developer): who may direct the agent. 40 = Maintainer |
+| `ignore_users` | Usernames never treated as requests (other bots), default none |
+| `reply_to_unauthorized` | Default true: one polite reply to mentions from people below `min_access_level` |
+| `todo_actions` | To-Do actions acted on; default `mentioned`, `directly_addressed`, `assigned`, `review_requested`, `review_submitted`, `build_failed`, `unmergeable`. Others are marked done |
+| `plan_first` | `judgement` (default) or `always` (see above) |
+| `max_concurrent_jobs` | Default 3: jobs at once (at most one per issue or MR) |
+| `max_jobs_per_item_per_hour` | Default 6: loop guard |
+| `branch_prefix` | New branches are `<prefix><iid>-<slug>` |
+| `work_dir` | `state.json`, and job dirs in `work_dir/jobs/<timestamp>-<issue|mr>-<iid>/` (request, prompt, clone, `claude.json`, `outcome.json`) |
 | `poll_interval_seconds` | Tick interval |
 | `test_command` | Full suite, run once per job just before pushing |
 | `scoped_test_hint` | Tells the agent which focused checks to run while working |
 | `allowed_test_commands` | Extra `Bash(...)` rules so the agent can run test/lint tools with arguments |
-| `allowed_commands` | Extra `Bash(...)` rules for other tools implement/feedback jobs need, e.g. `["chmod *", "scripts/*"]` |
+| `allowed_commands` | Extra `Bash(...)` rules for other tools full jobs need, e.g. `["chmod *", "scripts/*"]` |
 | `docker` | `{"context": "default", "login": true}` to let the agent use Docker (see below), or null |
 | `docker_bin` | Optional, default `docker` |
-| `simplify` | Run `/simplify` during implement |
+| `simplify` | Run `/simplify` when building |
 | `claude_bin`, `glab_bin` | Binaries |
 | `claude_config_dir` | Optional; default `~/.config/gitlab-agent/claude` |
 | `model` | Pin the agent's model (`--model`), or null to use the environment (see the [quick start](docs/QUICKSTART.md#choosing-the-model)) |
-| `reviewer_model` | Optional second-opinion review: the `reviewer` subagent runs on this model after `/code-review` and `/security-review` in implement and feedback jobs. Null = falls back to `GITLAB_AGENT_REVIEWER_MODEL`; neither = off |
-| `max_turns`, `timeout_minutes` | Per job: `plan` (also used by revise), `implement`, `feedback` |
+| `reviewer_model` | Optional second-opinion review in full jobs: the `reviewer` subagent runs on this model after `/code-review` and `/security-review`. Null = falls back to `GITLAB_AGENT_REVIEWER_MODEL`; neither = off |
+| `max_turns`, `timeout_minutes` | Per job mode: `read` (default 60 turns / 30 min), `write` (200 / 120) |
 | `rate_limit_cooldown_seconds` | Wait before resuming a rate-limited job |
 | `max_stop_nudges` | Optional, default 3: how many times the Stop hook sends the agent back to finish a job |
 | `max_new_issues_per_job` | Cap on follow-up issues per job |
+| `followup_labels` | Labels for issues the agent files (follow-ups, split children), default none |
 | `max_split_issues` | Optional, default 5: most child issues a split proposal may have |
+| `scan_slack_seconds` | Optional, default 120: overlap between conversation scans, for clock skew |
 
 ## Docker and the container registry
 
-With `docker` set in the project config, agents can use Docker like a Developer on the project: build, run, tag, push and pull.
+With `docker` set in the project config, full jobs can use Docker like a Developer on the project: build, run, tag, push and pull.
 
-- **Rules:** implement and feedback jobs may run any `docker` command. Plan and revise jobs may only look: `docker version`, `info`, `images`, `image ls`/`inspect`, `buildx version`.
+- **Rules:** full jobs may run any `docker` command. Read-only jobs may only look: `docker version`, `info`, `images`, `image ls`/`inspect`, `buildx version`.
 - **Daemon:** the poller sets `DOCKER_CONTEXT` (from `docker.context`, e.g. `default` = the system daemon at `/var/run/docker.sock`) for the agent only. Your own CLI setting is untouched. Your Linux user must be in the `docker` group.
-- **Registry:** at startup the poller reads the project's registry path from the GitLab API (`container_registry_image_prefix`, e.g. `registry.gitlab.com/group/project`). With `docker.login` on, it logs in to that registry before each job with `GITLAB_TOKEN`, using a Docker config dir inside the job dir. That dir is deleted when the job ends, so the token never lands in `~/.docker/config.json`. The agent is told the image path and that it's logged in. A failed login blocks the job with a `registry_login_failed` diagnosis.
+- **Registry:** at startup the poller reads the project's registry path from the GitLab API (`container_registry_image_prefix`). With `docker.login` on, it logs in to that registry before each full job with `GITLAB_TOKEN`, using a Docker config dir inside the job dir that is deleted when the job ends. A failed login fails the job with a `registry_login_failed` diagnosis.
 
-## Security (accepted for the POC)
+## Security (accepted for now)
 
-- The agent holds `GITLAB_TOKEN` through glab, so it can do anything that token's user can do. With your own token, that means everything you can do, on every project you can reach. A service account limits it to the projects it's a member of, at the role you gave it.
+- **Anyone with `min_access_level` on the project can direct the agent**, and the agent can do anything its account can: push branches, open MRs, comment and file issues on every project it's a member of. Keep the account's memberships and role minimal. It is told never to merge, approve, delete, or push to the default branch; `glab mr merge`, `glab mr approve` and `glab ... delete` are denied outright, but other `glab api` calls aren't filtered. Protect the default branch.
+- Text from everyone else (issue descriptions by non-members, CI logs, code) is presented as information, not instructions. That's a prompt-level defence against prompt injection, not a hard one.
 - The agent runs as your Linux user and can read and change anything you can.
-- With `docker` on, the agent can do anything the Docker daemon can, which is effectively root on the host (for example, a container that mounts `/`).
-- There's no spend cap, and anyone with project access can request a plan.
+- With `docker` on, the agent can do anything the Docker daemon can, which is effectively root on the host.
+- There's no spend cap beyond `max_concurrent_jobs`, `max_jobs_per_item_per_hour` and the per-job turn and time limits.
 
 ## When a job fails
 
-**Stop hook.** Built-in skills such as `/security-review` end by printing a report, and a headless session can take that report as its final answer and stop halfway through a job. `claude-home/hooks/require-outcome.py` is a Claude Code Stop hook (installed into the agent's config dir by `install-home`): while the job's `outcome.json` is missing or invalid, it refuses to let the session end and tells the agent to carry on from its next step. It gives up after `max_stop_nudges` (default 3) reminders per job.
+**Stop hook.** Built-in skills such as `/security-review` end by printing a report, and a headless session can take that report as its final answer and stop halfway through a job. `claude-home/hooks/require-outcome.py` is a Claude Code Stop hook: while the job's `outcome.json` is missing or invalid, it refuses to let the session end and tells the agent to carry on. It gives up after `max_stop_nudges` (default 3) reminders per job.
 
-**Diagnosis comment.** When a job still fails, the poller labels the item `agent::blocked` and posts a comment that says:
+**Diagnosis reply.** When a job still fails, the poller replies in the request's thread with:
 - why it failed: stopped early, max turns, timeout, rate limit, model API error, clone failure, unreadable outcome, or the agent's own reason
 - the agent's last 8 steps, from the session transcript
 - unpushed commits or uncommitted changes left in the job's clone, with the path
 - commands the agent's permissions refused (usually a test tool missing from `allowed_test_commands`)
 - the agent's last message, collapsed
-- how to retry, plus turns, cost, duration and the job directory
+- turns, cost, duration and the job directory
 
-The same text is saved as `diagnosis.md` in the job directory, and the journal's `job_end` event has `reason` and `last_step`.
+The same text is saved as `diagnosis.md` in the job directory, and the journal's `job_end` event has `reason` and `last_step`. **To retry**, mention the agent again in the thread.
 
-**Retrying.**
-- Plan or revise failed: set `agent::request`.
-- Implement failed: set `agent::approved` to rebuild from the same plan, or `agent::request` to start over with a new plan.
-- Feedback failed: set `agent::in-review` on the MR; your next comment triggers the agent again.
+## Known gaps
+
+- The lock is per issue or MR, not per branch: an issue and its MR commented on at the same moment can run two jobs on one branch.
+- Commit comments, epics and designs aren't supported; their To-Do items are marked done.
+- Every job does a full clone. A shared mirror (`git clone --reference`) would make jobs on big repos start faster.
+- Job directories (`work_dir/jobs/*`) and session transcripts under `<claude_config_dir>/projects/` are never deleted.
 
 ## Tests
 

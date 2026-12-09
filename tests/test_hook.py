@@ -1,6 +1,7 @@
 """The Stop hook that keeps a job going until outcome.json exists. Runs the real script."""
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -13,10 +14,11 @@ HOOK = Path(__file__).resolve().parent.parent / "claude-home" / "hooks" / "requi
 class HookTest(unittest.TestCase):
     def setUp(self):
         self.job = Path(tempfile.mkdtemp())
-        self.write_job("plan")
+        self.write_job("read")
 
-    def write_job(self, kind, cap=3):
-        (self.job / "job.json").write_text(json.dumps({"kind": kind, "iid": 2, "max_stop_nudges": cap}))
+    def write_job(self, mode, cap=3):
+        (self.job / "job.json").write_text(json.dumps({"kind": "issue", "iid": 2, "mode": mode,
+                                                       "max_stop_nudges": cap}))
 
     def run_hook(self, job_dir=True):
         env = {k: v for k, v in os.environ.items() if k != "AGENT_JOB_DIR"}
@@ -43,21 +45,24 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(self.run_hook())
         self.assertEqual(self.nudges(), 0)
 
-    def test_implement_ok_needs_mr(self):
-        self.write_job("implement")
-        (self.job / "outcome.json").write_text('{"status": "ok", "summary": "done"}')
-        out = self.run_hook()
-        self.assertIn("no mr_iid", out["reason"])
-        self.assertIn("open the MR", out["reason"])
+    def test_every_status_is_accepted(self):
+        for status in ("ok", "waiting", "no_reply", "failed"):
+            (self.job / "outcome.json").write_text(json.dumps({"status": status, "summary": "s"}))
+            self.assertIsNone(self.run_hook(), status)
+
+    def test_mode_specific_next_steps(self):
+        self.assertIn("post your reply", self.run_hook()["reason"])
+        self.write_job("write")
+        self.assertIn("open or update the MR", self.run_hook()["reason"])
 
     def test_split_needs_issues(self):
-        self.write_job("implement")
+        self.write_job("write")
         (self.job / "outcome.json").write_text('{"status": "split", "summary": "s", "issues": [11, 12]}')
         self.assertIsNone(self.run_hook())
         (self.job / "outcome.json").write_text('{"status": "split", "summary": "s"}')
         out = self.run_hook()
         self.assertIn("no issues list", out["reason"])
-        self.assertIn("split-issue", out["reason"])
+        self.assertIn("approved split proposal", out["reason"])
 
     def test_invalid_json_names_the_error(self):
         (self.job / "outcome.json").write_text("{nope")
@@ -72,6 +77,10 @@ class HookTest(unittest.TestCase):
             self.assertIsNotNone(self.run_hook())
         self.assertIsNone(self.run_hook())
         self.assertEqual(self.nudges(), 3)
+
+    def test_statuses_match_the_poller(self):
+        from agent import diagnose
+        self.assertEqual(runpy.run_path(str(HOOK))["STATUSES"], diagnose.STATUSES)
 
     def test_outside_a_job_does_nothing(self):
         self.assertIsNone(self.run_hook(job_dir=False))

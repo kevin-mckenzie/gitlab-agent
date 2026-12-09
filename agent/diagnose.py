@@ -1,5 +1,5 @@
 """Explain a failed job: collect facts from the job directory, and format the comment
-the poller posts on the blocked item. `format_comment` is pure and unit tested.
+the poller posts in reply to the request. `format_comment` is pure and unit tested.
 """
 import json
 import subprocess
@@ -16,11 +16,11 @@ REASONS = {
     "registry_login_failed": "the poller couldn't log in to the container registry: {detail}",
     "invalid_outcome": "the agent wrote an unreadable outcome.json: {detail}",
     "agent_failed": "the agent reported that it couldn't finish: {detail}",
-    "no_mr": "the agent reported success but gave no MR number",
+    "stopped": "the poller was stopped while the job ran",
     "poller_error": "the poller itself hit an error: {detail}",
 }
 
-STATUSES = ("ok", "needs_info", "needs_replan", "split", "failed")
+STATUSES = ("ok", "waiting", "no_reply", "split", "failed")
 MAX_STEPS = 8
 MAX_MESSAGE = 1500
 
@@ -178,13 +178,10 @@ def collect(cfg, job_dir, reason, result=None, detail=None, duration_s=None):
 
 # -- the comment ------------------------------------------------------------------
 
-def retry_hint(kind):
-    if kind == "implement":
-        return ("Set `agent::approved` to retry the build with the same plan, "
-                "or `agent::request` to start over with a new plan.")
-    if kind == "feedback":
-        return "Fix the cause, then set `agent::in-review` on this MR; your next comment triggers the agent again."
-    return "Set `agent::request` to plan again."
+def retry_hint(agent_user=None):
+    who = "@%s" % agent_user if agent_user else "me"
+    return ("Mention %s again in this thread to retry, and say what to do differently if "
+            "something above needs a change first." % who)
 
 
 def _code(text):
@@ -202,9 +199,9 @@ def _fmt_reason(facts):
     return template.format(**values)
 
 
-def format_comment(kind, facts):
-    """Markdown for the blocked item. glab.comment() adds the AGENT COMMENT prefix and marker."""
-    out = ["The agent's **%s** job did not finish: %s." % (kind, _fmt_reason(facts))]
+def format_comment(facts, agent_user=None):
+    """Markdown for the reply to a request whose job failed. glab adds the marker."""
+    out = ["This request didn't finish: %s." % _fmt_reason(facts)]
 
     if facts.get("steps"):
         out.append("**What it did last**")
@@ -234,7 +231,7 @@ def format_comment(kind, facts):
             msg = msg[:MAX_MESSAGE] + "\n\n…(truncated)"
         out.append("<details><summary>The agent's last message</summary>\n\n%s\n\n</details>" % msg)
 
-    out.append("**To retry:** %s" % retry_hint(kind))
+    out.append("**To retry:** %s" % retry_hint(agent_user))
 
     stats = []
     if facts.get("num_turns") is not None:

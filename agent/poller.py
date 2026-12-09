@@ -1,24 +1,28 @@
-"""The poller: one process per project. Reads GitLab, runs one job at a time, moves labels.
+"""The poller: one process per project. Reads the agent's GitLab To-Do list and the
+conversations it's part of, runs a job per request (a few at once, one per issue or MR),
+and makes sure every request gets an answer in its thread.
 
     python3 -m agent.poller --config ~/.config/gitlab-agent/<project>.json [--once] [--dry-run]
-    python3 -m agent.poller --config ... setup-labels
     python3 -m agent.poller install-home
 """
 import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import string
 import subprocess
 import sys
+import threading
 import time
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agent import diagnose, rules
-from agent.glab import Glab, glab_env
+from agent import context, diagnose, rules
+from agent.glab import Glab, GlabError, glab_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CLAUDE_HOME = "~/.config/gitlab-agent/claude"
@@ -38,42 +42,46 @@ DEFAULTS = {
     "claude_config_dir": DEFAULT_CLAUDE_HOME,
     "model": None,
     "reviewer_model": None,
-    "max_turns": {"plan": 60, "implement": 200, "feedback": 120},
-    "timeout_minutes": {"plan": 20, "implement": 120, "feedback": 60},
+    "max_turns": {"read": 60, "write": 200},
+    "timeout_minutes": {"read": 30, "write": 120},
     "rate_limit_cooldown_seconds": 180,
     "rate_limit_max_tries": 5,
     "max_stop_nudges": 3,
     "max_new_issues_per_job": 3,
     "max_split_issues": 5,
-    "identity": "auto",
+    "agent_username": None,
+    "min_access_level": 30,
+    "max_concurrent_jobs": 3,
+    "max_jobs_per_item_per_hour": 6,
+    "todo_actions": list(rules.DEFAULT_TODO_ACTIONS),
+    "ignore_users": [],
+    "reply_to_unauthorized": True,
+    "followup_labels": [],
+    "plan_first": "judgement",
+    "scan_slack_seconds": 120,
 }
-IDENTITIES = ("auto", "shared", "separate")
+REQUIRED = ["gitlab_url", "project_id", "project_path", "default_branch", "work_dir", "test_command"]
+OBSOLETE = ["approvers", "identity"]
+PLAN_FIRST = ("judgement", "always")
+ROLES = {10: "Guest", 15: "Planner", 20: "Reporter", 30: "Developer", 40: "Maintainer", 50: "Owner"}
 REVIEWER_MODEL_ENV = "GITLAB_AGENT_REVIEWER_MODEL"
-REVIEWER_JOBS = ("implement", "feedback")
-REQUIRED = ["gitlab_url", "project_id", "project_path", "default_branch", "approvers", "work_dir", "test_command"]
 
 READ_TOOLS = ["Read", "Glob", "Grep", "Bash(glab *)", "Bash(git log *)", "Bash(git show *)",
-              "Bash(git grep *)", "Bash(git diff *)", "Bash(git status *)", "Bash(cat *)"]
+              "Bash(git grep *)", "Bash(git diff *)", "Bash(git status *)", "Bash(git blame *)",
+              "Bash(git fetch *)", "Bash(cat *)"]
 # NOTE FOR NETWORK AGENT: check the rule syntax (Bash(git *) or Bash(git:*)) and the
 # subagent tool name (Agent or Task) on the pinned Claude Code version.
 WRITE_TOOLS = ["Edit", "Write", "Bash(git *)", "Agent", "Skill"]
 DOCKER_WRITE_TOOLS = ["Bash(docker *)"]
-# Plan jobs stay read-only: they may only look at what Docker has.
+# Read-only jobs may only look at what Docker has.
 DOCKER_READ_TOOLS = ["Bash(docker version*)", "Bash(docker info*)", "Bash(docker images*)",
                      "Bash(docker image ls*)", "Bash(docker image inspect *)", "Bash(docker buildx version*)"]
+# NOTE FOR NETWORK AGENT: check that --disallowedTools takes these rules and that they win
+# over the Bash(glab *) allow rule on the pinned Claude Code version.
+DENY_TOOLS = ["Bash(glab mr merge*)", "Bash(glab mr approve*)", "Bash(glab * delete*)"]
 
-LABEL_COLORS = {
-    "proposed": ("#a8d695", "Filed by the agent; a person decides"),
-    "request": ("#428bca", "Please plan this"),
-    "planning": ("#f0ad4e", "Plan job running"),
-    "plan-review": ("#5843ad", "Plan posted; waiting for an approver"),
-    "approved": ("#69d100", "Approver accepted the plan"),
-    "implementing": ("#f0ad4e", "Implement job running"),
-    "in-review": ("#004e00", "MR is ready for review"),
-    "revising": ("#f0ad4e", "Feedback job running"),
-    "blocked": ("#d9534f", "Needs a person; reason in a comment"),
-    "split": ("#8fbc8f", "Split into child issues; close when happy with the split"),
-}
+_LOG_LOCK = threading.Lock()
+STOPPING = threading.Event()
 
 
 # -- small helpers --------------------------------------------------------------
@@ -81,7 +89,8 @@ LABEL_COLORS = {
 def log(event, **fields):
     rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "event": event}
     rec.update(fields)
-    print(json.dumps(rec, default=str), flush=True)
+    with _LOG_LOCK:
+        print(json.dumps(rec, default=str), flush=True)
 
 
 def now_utc():
@@ -94,6 +103,9 @@ def load_config(path):
     missing = [k for k in REQUIRED if k not in cfg]
     if missing:
         raise SystemExit("config %s is missing: %s" % (path, ", ".join(missing)))
+    old = [k for k in OBSOLETE if k in cfg]
+    if old:
+        log("config_obsolete", keys=old, note="ignored: anyone with min_access_level directs the agent")
     merged = dict(DEFAULTS)
     merged.update(cfg)
     for key in ("max_turns", "timeout_minutes"):
@@ -103,12 +115,13 @@ def load_config(path):
     for key in ("work_dir", "ca_bundle", "claude_config_dir"):
         if merged.get(key):
             merged[key] = os.path.expanduser(merged[key])
+    if merged["plan_first"] not in PLAN_FIRST:
+        raise SystemExit("plan_first must be one of %s, not %r" % (", ".join(PLAN_FIRST), merged["plan_first"]))
     return merged
 
 
-def job_family(kind):
-    """max_turns/timeout keys: revise shares plan's limits."""
-    return "plan" if kind == "revise" else kind
+def role_name(level):
+    return ROLES.get(level, "access level %s" % level)
 
 
 def branch_name(cfg, iid, title):
@@ -134,32 +147,9 @@ def git_env(cfg, base):
     return env
 
 
-def shared_identity(cfg):
-    """True when the agent posts as an approver's own account (see rules module docstring)."""
-    return cfg.get("_identity", "shared") == "shared"
-
-
-def resolve_identity(cfg, user):
-    """'shared' or 'separate' for the token's user. auto: shared if the token belongs to an
-    approver (their comments and the agent's share an author), else separate."""
-    mode = cfg.get("identity") or "auto"
-    if mode not in IDENTITIES:
-        raise SystemExit("identity must be one of %s, not %r" % (", ".join(IDENTITIES), mode))
-    is_approver = user in cfg["approvers"]
-    if mode == "auto":
-        return "shared" if is_approver else "separate"
-    if mode == "separate" and is_approver:
-        raise SystemExit("identity is 'separate' but the token's user %r is an approver; use the "
-                         "agent's own account's token, or identity 'shared'" % user)
-    return mode
-
-
 def identity_env(cfg, base):
-    """Separate mode: commits are authored by the agent's account, not the Linux user's git
-    identity. Shared mode: unchanged."""
+    """Commits are authored by the agent's GitLab account, not the Linux user's git identity."""
     env = dict(base)
-    if shared_identity(cfg):
-        return env
     info = cfg.get("_user_info") or {}
     user = info.get("username") or cfg.get("_user")
     if not user:
@@ -173,31 +163,14 @@ def identity_env(cfg, base):
     return env
 
 
-def identity_text(cfg):
-    """(IDENTITY_NOTE, AGENT_LABEL_RULE) for CLAUDE.md."""
-    marker = "`%s`" % rules.MARKER
-    if shared_identity(cfg):
-        return ("You post as the same GitLab user as the approvers, so label everything you "
-                "write on GitLab (issue and MR comments, thread replies, MR descriptions, new "
-                "issues).",
-                "Label it like this: the **first line** is exactly `%s`, and the **last line** is "
-                "exactly %s. Comments that start with `%s` or carry that marker are yours (or the "
-                "poller's); comments without them are from people."
-                % (rules.AGENT_PREFIX, marker, rules.AGENT_PREFIX))
-    return ("You post as GitLab user `%s`, your own account; the approvers are other people. "
-            "Comments by `%s` are yours (or the poller's)." % (cfg.get("_user"), cfg.get("_user")),
-            "Label everything you write on GitLab (issue and MR comments, thread replies, MR "
-            "descriptions, new issues): the **last line** is exactly %s. Don't add an "
-            "`%s` line." % (marker, rules.AGENT_PREFIX))
-
-
-def allowed_tools(kind, cfg, job_dir):
+def allowed_tools(mode, cfg, job_dir):
     tools = list(READ_TOOLS)
-    # Every job may write inside the job dir (outcome.json, comment drafts).
+    # Every job may write files in the job dir (outcome.json, comment drafts); read-only jobs
+    # only directly in it, so not in the clone (job_dir/repo).
     # File-path rules are Edit(...) rules; they cover Write too. "//" = absolute path.
-    tools.append("Edit(/%s/**)" % str(job_dir))
+    tools.append(("Edit(/%s/**)" if mode == "write" else "Edit(/%s/*)") % str(job_dir))
     docker = bool(cfg.get("docker"))
-    if kind in ("implement", "feedback"):
+    if mode == "write":
         tools += WRITE_TOOLS
         if docker:
             tools += DOCKER_WRITE_TOOLS
@@ -218,8 +191,8 @@ def docker_notes(cfg):
     """The Docker section of CLAUDE.md, or "" when Docker is off for the project."""
     if not cfg.get("docker"):
         return ""
-    lines = ["- Docker is available (the host's system daemon). Use `docker run --rm`, and remove "
-             "any container you start."]
+    lines = ["- Docker is available (the host's system daemon) in full jobs. Use `docker run --rm`, "
+             "and remove any container you start."]
     if cfg.get("_registry_image"):
         lines.append(
             "- The project's container registry is %s, and you are already logged in to it. "
@@ -247,16 +220,28 @@ def reviewer_agent(model, home_src=None):
     }
 
 
-def template_values(cfg, item, kind, job_dir, branch, reviewer=None):
-    identity_note, label_rule = identity_text(cfg)
+def plan_first_text(cfg):
+    if cfg.get("plan_first") == "always":
+        return ("Before changing code for any new piece of work, post a plan and wait for a "
+                "developer other than you to approve it. Small fixes a developer asks for on an "
+                "existing MR don't need a plan.")
+    return ("Issue assignments always get a plan first. For mentions, use judgement like a senior "
+            "developer: do small, clear requests directly; post a plan and wait for approval when "
+            "the work is large (Size L), ambiguous, risky, or changes behaviour people rely on.")
+
+
+def template_values(cfg, unit, job_dir, branch, reviewer=None):
+    kind, iid = unit["target"]
+    labels = cfg.get("followup_labels") or []
     return {
-        "IDENTITY_NOTE": identity_note,
-        "AGENT_LABEL_RULE": label_rule,
+        "AGENT_USER": cfg.get("_user") or "",
+        "MIN_ROLE": role_name(cfg["min_access_level"]),
+        "PLAN_FIRST": plan_first_text(cfg),
+        "FOLLOWUP_LABEL_ARGS": "".join(" --label %s" % shlex.quote(lab) for lab in labels),
         "DOCKER_NOTES": docker_notes(cfg),
         "REGISTRY": cfg.get("_registry") or "",
         "REGISTRY_IMAGE": cfg.get("_registry_image") or "",
         "PROJECT_PATH": cfg["project_path"],
-        "APPROVERS": ", ".join(cfg["approvers"]),
         "BRANCH_PREFIX": cfg["branch_prefix"],
         "DEFAULT_BRANCH": cfg["default_branch"],
         "TEST_COMMAND": cfg["test_command"],
@@ -264,12 +249,14 @@ def template_values(cfg, item, kind, job_dir, branch, reviewer=None):
         "SIMPLIFY": "on" if cfg.get("simplify") else "off",
         "REVIEWER": "on (model %s)" % reviewer if reviewer else "off",
         "MAX_NEW_ISSUES": str(cfg["max_new_issues_per_job"]),
-        "MAX_SPLIT_ISSUES": str(cfg.get("max_split_issues") or DEFAULTS["max_split_issues"]),
+        "MAX_SPLIT_ISSUES": str(cfg["max_split_issues"]),
         "MARKER": rules.MARKER,
         "JOB_DIR": str(job_dir),
         "OUTCOME": str(Path(job_dir) / "outcome.json"),
-        "IID": str(item["iid"]),
-        "MR_IID": str(item["iid"]) if kind == "feedback" else "",
+        "REQUEST": str(Path(job_dir) / "request.md"),
+        "TARGET": rules.target_ref(unit["target"]),
+        "IID": str(iid),
+        "MODE": unit["mode"],
         "BRANCH": branch or "",
     }
 
@@ -279,9 +266,9 @@ def render_braces(text, values):
     return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values.get(m.group(1), m.group(0)), text)
 
 
-def render_prompt(kind, values, prompts_dir=None):
+def render_prompt(name, values, prompts_dir=None):
     prompts_dir = Path(prompts_dir or REPO_ROOT / "prompts")
-    text = (prompts_dir / ("%s.md" % kind)).read_text()
+    text = (prompts_dir / ("%s.md" % name)).read_text()
     return string.Template(text).safe_substitute(values)
 
 
@@ -293,26 +280,39 @@ def render_system(values, home_src=None):
 # -- running claude ----------------------------------------------------------
 
 RATE_RE = re.compile(r"rate.?limit|\b429\b|overloaded", re.I)
+_ACTIVE = set()
+_ACTIVE_LOCK = threading.Lock()
 
 
-def claude_argv(cfg, kind, job_dir, system_prompt, resume=None, reviewer=None):
+def claude_argv(cfg, mode, job_dir, system_prompt, resume=None, reviewer=None):
     prompt = "Continue the job." if resume else "Read and follow %s" % (Path(job_dir) / "prompt.md")
-    fam = job_family(kind)
     argv = [cfg["claude_bin"], "-p", prompt,
             "--output-format", "json",
-            "--max-turns", str(cfg["max_turns"].get(fam, 100)),
-            "--permission-mode", "acceptEdits" if kind in ("implement", "feedback") else "default",
-            "--allowedTools", ",".join(allowed_tools(kind, cfg, job_dir)),
+            "--max-turns", str(cfg["max_turns"].get(mode, 100)),
+            "--permission-mode", "acceptEdits" if mode == "write" else "default",
+            "--allowedTools", ",".join(allowed_tools(mode, cfg, job_dir)),
+            "--disallowedTools", ",".join(DENY_TOOLS),
             "--add-dir", str(job_dir),
             "--append-system-prompt", system_prompt]
     if cfg.get("model"):
         argv += ["--model", cfg["model"]]
-    if reviewer and kind in REVIEWER_JOBS:
+    if reviewer and mode == "write":
         # Overrides the same-named agent file in CLAUDE_CONFIG_DIR/agents for this session only.
         argv += ["--agents", json.dumps({"reviewer": reviewer_agent(reviewer)})]
     if resume:
         argv += ["--resume", resume]
     return argv
+
+
+def kill_active():
+    """Stop every running claude process group (on shutdown)."""
+    with _ACTIVE_LOCK:
+        pids = list(_ACTIVE)
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def run_process(argv, cwd, env, timeout):
@@ -321,22 +321,28 @@ def run_process(argv, cwd, env, timeout):
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=True)
+    with _ACTIVE_LOCK:
+        _ACTIVE.add(proc.pid)
     try:
-        out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, out, err
-    except subprocess.TimeoutExpired:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                break
-            try:
-                out, err = proc.communicate(timeout=10)
-                return None, out, err
-            except subprocess.TimeoutExpired:
-                continue
-        out, err = proc.communicate()
-        return None, out, err
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    break
+                try:
+                    out, err = proc.communicate(timeout=10)
+                    return None, out, err
+                except subprocess.TimeoutExpired:
+                    continue
+            out, err = proc.communicate()
+            return None, out, err
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE.discard(proc.pid)
 
 
 def parse_claude_output(stdout):
@@ -360,20 +366,22 @@ def is_rate_limited(returncode, result, stdout, stderr):
     return bool(RATE_RE.search(text))
 
 
-def run_claude(cfg, kind, job_dir, env, system_prompt, sleep=time.sleep, reviewer=None):
+def run_claude(cfg, mode, job_dir, env, system_prompt, sleep=time.sleep, reviewer=None):
     """Run the worker, resuming after rate limits. Returns (status, last result dict);
-    status is 'done', 'timeout' or 'rate_limited'."""
+    status is 'done', 'timeout', 'rate_limited' or 'stopped' (poller shutting down)."""
     job_dir = Path(job_dir)
-    timeout = cfg["timeout_minutes"].get(job_family(kind), 60) * 60
+    timeout = cfg["timeout_minutes"].get(mode, 60) * 60
     deadline = time.monotonic() + timeout
     session = None
     result = {}
     tries = cfg.get("rate_limit_max_tries", 5)
     for attempt in range(1, tries + 1):
+        if STOPPING.is_set():  # shutdown already killed the running claudes: start no more
+            return "stopped", result
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return "timeout", result
-        argv = claude_argv(cfg, kind, job_dir, system_prompt, resume=session, reviewer=reviewer)
+        argv = claude_argv(cfg, mode, job_dir, system_prompt, resume=session, reviewer=reviewer)
         rc, out, err = run_process(argv, cwd=str(job_dir / "repo"), env=env, timeout=remaining)
         (job_dir / "claude.json").write_text(out or "")
         if attempt > 1:
@@ -382,17 +390,19 @@ def run_claude(cfg, kind, job_dir, env, system_prompt, sleep=time.sleep, reviewe
             with open(job_dir / "claude.stderr", "a") as f:
                 f.write(err)
         result = parse_claude_output(out)
-        log("claude_run", kind=kind, attempt=attempt, returncode=rc,
+        log("claude_run", job=job_dir.name, attempt=attempt, returncode=rc,
             subtype=result.get("subtype"), is_error=result.get("is_error"),
             num_turns=result.get("num_turns"), cost_usd=result.get("total_cost_usd"),
             session_id=result.get("session_id"))
+        if STOPPING.is_set():
+            return "stopped", result
         if rc is None:
             return "timeout", result
         if not is_rate_limited(rc, result, out, err):
             return "done", result
         session = result.get("session_id") or session
         if attempt < tries:
-            log("rate_limited", kind=kind, attempt=attempt,
+            log("rate_limited", job=job_dir.name, attempt=attempt,
                 cooldown=cfg["rate_limit_cooldown_seconds"])
             sleep(cfg["rate_limit_cooldown_seconds"])
     return "rate_limited", result
@@ -431,34 +441,53 @@ def cleanup_docker(job_dir):
     shutil.rmtree(Path(job_dir) / ".docker", ignore_errors=True)
 
 
-def run_job(cfg, action, base_env=None, sleep=time.sleep):
+def new_job_dir(cfg, target):
+    stamp = now_utc().strftime("%Y%m%d-%H%M%S")
+    base = Path(cfg["work_dir"]) / "jobs" / ("%s-%s-%s" % (stamp, target[0], target[1]))
+    path, n = base, 1
+    while path.exists():
+        n += 1
+        path = base.with_name("%s.%d" % (base.name, n))
+    path.mkdir(parents=True)
+    return path
+
+
+def job_branches(cfg, unit):
+    """(branch the agent works on, branch to clone)."""
+    item = unit["item"]
+    kind, iid = unit["target"]
+    if kind == "mr":
+        branch = item.get("source_branch")
+        return branch, (cfg["default_branch"] if item["is_fork"] or not branch else branch)
+    return branch_name(cfg, iid, item["title"]), cfg["default_branch"]
+
+
+def clone(cfg, env, branch, dest):
+    return subprocess.run(["git", "clone", "--quiet", "--branch", branch, repo_url(cfg), str(dest)],
+                          env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+
+def run_job(cfg, unit, base_env=None, sleep=time.sleep):
     """Clone, render, run claude, read the outcome. Never raises for job failures.
     Returns (job_dir, outcome, facts); facts is None on success, else a diagnose.collect()
     dict explaining the failure."""
-    kind, item = action.kind, action.item
+    mode = unit["mode"]
     started = time.monotonic()
-    stamp = now_utc().strftime("%Y%m%d-%H%M%S")
-    job_dir = Path(cfg["work_dir"]) / "jobs" / ("%s-%s-%s" % (stamp, kind, item["iid"]))
-    job_dir.mkdir(parents=True, exist_ok=False)
+    job_dir = new_job_dir(cfg, unit["target"])
 
     def fail(reason, detail=None, result=None, summary=None):
         facts = diagnose.collect(cfg, job_dir, reason, result=result, detail=detail,
                                  duration_s=time.monotonic() - started)
         return job_dir, {"status": "failed", "summary": summary or detail or reason}, facts
 
-    if kind == "feedback":
-        branch = item["source_branch"]
-    elif kind == "implement":
-        branch = branch_name(cfg, item["iid"], item["title"])
-    else:
-        branch = None
-    clone_branch = branch if kind == "feedback" else cfg["default_branch"]
-    fam = job_family(kind)
+    branch, clone_branch = job_branches(cfg, unit)
     (job_dir / "job.json").write_text(json.dumps({
-        "kind": kind, "iid": item["iid"], "branch": branch,
+        "kind": unit["target"][0], "iid": unit["target"][1], "mode": mode, "branch": branch,
+        "triggers": [t["type"] for t in unit["triggers"]],
+        "todo_ids": unit["todo_ids"],
         "outcome": str(job_dir / "outcome.json"),
-        "max_stop_nudges": cfg.get("max_stop_nudges", 3),
-        "max_turns": cfg["max_turns"].get(fam), "timeout_minutes": cfg["timeout_minutes"].get(fam),
+        "max_stop_nudges": cfg["max_stop_nudges"],
+        "max_turns": cfg["max_turns"].get(mode), "timeout_minutes": cfg["timeout_minutes"].get(mode),
     }, indent=2))
 
     env = glab_env(cfg, base_env)
@@ -469,26 +498,28 @@ def run_job(cfg, action, base_env=None, sleep=time.sleep):
     if not env.get("GITLAB_TOKEN"):
         return fail("poller_error", "GITLAB_TOKEN is not set for the poller.")
 
-    clone = subprocess.run(["git", "clone", "--quiet", "--branch", clone_branch, repo_url(cfg),
-                            str(job_dir / "repo")], env=env, capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL)
-    if clone.returncode != 0:
-        return fail("clone_failed", clone.stderr.strip()[-500:])
+    cloned = clone(cfg, env, clone_branch, job_dir / "repo")
+    if cloned.returncode != 0 and clone_branch != cfg["default_branch"]:
+        # e.g. the MR is merged and its branch deleted: answer from the default branch.
+        log("clone_fallback", branch=clone_branch, error=cloned.stderr.strip()[-200:])
+        shutil.rmtree(job_dir / "repo", ignore_errors=True)
+        cloned = clone(cfg, env, cfg["default_branch"], job_dir / "repo")
+    if cloned.returncode != 0:
+        return fail("clone_failed", cloned.stderr.strip()[-500:])
 
-    docker_error = setup_docker(cfg, job_dir, env)
+    docker_error = setup_docker(cfg, job_dir, env) if mode == "write" else None
     try:
         if docker_error:
             return fail("registry_login_failed", docker_error)
-        reviewer = reviewer_model(cfg, env) if kind in REVIEWER_JOBS else None
-        values = template_values(cfg, item, kind, job_dir, branch, reviewer=reviewer)
-        (job_dir / "prompt.md").write_text(render_prompt(kind, values))
+        reviewer = reviewer_model(cfg, env) if mode == "write" else None
+        values = template_values(cfg, unit, job_dir, branch, reviewer=reviewer)
+        (job_dir / "request.md").write_text(context.render_request(unit, cfg.get("_user"), job_dir))
+        (job_dir / "prompt.md").write_text(render_prompt("respond", values))
         system_prompt = render_system(values)
-        status, result = run_claude(cfg, kind, job_dir, env, system_prompt, sleep=sleep,
+        status, result = run_claude(cfg, mode, job_dir, env, system_prompt, sleep=sleep,
                                     reviewer=reviewer)
-        if status == "timeout":
-            return fail("timeout", result=result)
-        if status == "rate_limited":
-            return fail("rate_limited", result=result)
+        if status != "done":  # stopped, timeout or rate_limited
+            return fail(status, result=result)
         outcome, error = diagnose.read_outcome(job_dir)
         if outcome is None:
             if error:
@@ -502,199 +533,448 @@ def run_job(cfg, action, base_env=None, sleep=time.sleep):
             facts = diagnose.collect(cfg, job_dir, "agent_failed", result=result,
                                      detail=outcome.get("summary"), duration_s=time.monotonic() - started)
             return job_dir, outcome, facts
-        if kind == "implement" and outcome["status"] == "ok" and not outcome.get("mr_iid"):
-            facts = diagnose.collect(cfg, job_dir, "no_mr", result=result,
-                                     duration_s=time.monotonic() - started)
-            return job_dir, outcome, facts
         return job_dir, outcome, None
     finally:
         cleanup_docker(job_dir)
 
 
-def note_ids(gl, kind, iid):
-    """Ids of the item's notes right now, or None if they can't be read."""
+# -- state ----------------------------------------------------------------------
+
+class StateStore:
+    """Watermarks in work_dir/state.json. GitLab is the source of truth; losing this file
+    only means the poller starts watching from now (pending To-Do items still run).
+
+    watch_since: when watching started (default handled time for items never handled);
+    scan_since: the last conversation scan; handled: per target, the newest request time a
+    job consumed; pending: targets to look at again (deferred, or finished while new
+    comments may have arrived)."""
+
+    def __init__(self, path, now):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        data = {}
+        if self.path.exists():
+            try:
+                data = json.loads(self.path.read_text())
+            except ValueError as e:
+                log("state_unreadable", path=str(self.path), error=str(e))
+            if not isinstance(data, dict):
+                log("state_unreadable", path=str(self.path), error="not a JSON object")
+                data = {}
+        start = rules.iso(now)
+        self.data = {
+            "version": 1,
+            "watch_since": data.get("watch_since") or start,
+            "scan_since": data.get("scan_since") or start,
+            "handled": dict(data.get("handled") or {}),
+            "pending": sorted(set(data.get("pending") or [])),
+        }
+
+    def handled(self, target):
+        """The target's own handled watermark, or None if no job ever handled it."""
+        with self.lock:
+            return self.data["handled"].get(rules.target_key(target))
+
+    def handled_since(self, target):
+        """The target's handled watermark, defaulting to when watching started."""
+        with self.lock:
+            return self._handled_since(rules.target_key(target))
+
+    def _handled_since(self, key):
+        return self.data["handled"].get(key) or self.data["watch_since"]
+
+    def consume(self, target, triggers):
+        with self.lock:
+            key = rules.target_key(target)
+            self.data["handled"][key] = rules.handled_until(triggers, self._handled_since(key))
+
+    @property
+    def scan_since(self):
+        return self.data["scan_since"]
+
+    def set_scan_since(self, when):
+        with self.lock:
+            self.data["scan_since"] = rules.iso(when)
+
+    def pending_targets(self):
+        with self.lock:
+            return [rules.parse_target_key(key) for key in self.data["pending"]]
+
+    def add_pending(self, target):
+        with self.lock:
+            key = rules.target_key(target)
+            if key not in self.data["pending"]:
+                self.data["pending"] = sorted(self.data["pending"] + [key])
+
+    def discard_pending(self, target):
+        with self.lock:
+            key = rules.target_key(target)
+            self.data["pending"] = [k for k in self.data["pending"] if k != key]
+
+    def save(self):
+        with self.lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True))
+            os.replace(str(tmp), str(self.path))
+
+
+class Directors:
+    """Who may direct the agent: project members at or above min_access_level (the agent
+    itself and ignore_users are excluded by the rules). Access levels are cached for ttl
+    seconds."""
+
+    def __init__(self, gl, cfg, ttl=600, clock=time.monotonic):
+        self.gl = gl
+        self.cfg = cfg
+        self.ttl = ttl
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.levels = {}
+        self.ids = {}
+
+    def level(self, username, user_id=None):
+        with self.lock:
+            hit = self.levels.get(username)
+            if hit and self.clock() - hit[1] < self.ttl:
+                return hit[0]
+        if user_id is None:
+            with self.lock:
+                user_id = self.ids.get(username)
+            if user_id is None:
+                user_id = self.gl.user_id(username)
+                with self.lock:
+                    self.ids[username] = user_id
+        level = self.gl.access_level(user_id) if user_id is not None else 0
+        with self.lock:
+            self.levels[username] = (level, self.clock())
+        return level
+
+    def __call__(self, username, user_id=None):
+        return bool(username) and self.level(username, user_id) >= self.cfg["min_access_level"]
+
+
+# -- one tick: find the work ---------------------------------------------------
+
+def gather(cfg, gl, state, directors, busy=(), seen=None):
+    """Read GitLab: (units, refusals, ignored_todo_ids).
+
+    units: one per target with requests (rules.make_unit); refusals: triggers from people
+    who may not direct the agent; ignored: To-Do items to mark done without acting.
+    busy: targets not to examine now (running, or over their hourly cap); they stay pending.
+    seen: target -> updated_at when last examined; a listed item that hasn't changed since,
+    and has no To-Do item and isn't pending, is skipped (updated in place)."""
+    seen = {} if seen is None else seen
+    actions = set(cfg["todo_actions"])
+    todos_by_target, ignored = {}, []
+    for raw in gl.todos():
+        todo = rules.normalize_todo(raw)
+        if todo["action"] not in actions or todo["kind"] is None:
+            ignored.append(todo["id"])
+        else:
+            todos_by_target.setdefault((todo["kind"], todo["iid"]), []).append(todo)
+
+    since = rules.parse_ts(state.scan_since) - timedelta(seconds=cfg["scan_slack_seconds"])
+    listed = {}
+    for kind in ("issue", "mr"):
+        for raw in gl.list_updated(kind, rules.iso(since)):
+            listed[(kind, raw["iid"])] = raw
+
+    pending = set(state.pending_targets())
+    units, refusals = [], []
+    for target in sorted(set(todos_by_target) | set(listed) | pending):
+        if target in busy:
+            state.add_pending(target)
+            continue
+        raw = listed.get(target)
+        if (raw and target not in todos_by_target and target not in pending
+                and seen.get(target) == raw.get("updated_at")):
+            continue
+        try:
+            unit, refused, ign = _examine(cfg, gl, state, directors, target, raw,
+                                          todos_by_target.get(target, []))
+        except GlabError as e:
+            if e.status == 404:  # deleted, or no longer visible to the agent
+                log("target_gone", target=rules.target_key(target))
+                ignored += [t["id"] for t in todos_by_target.get(target, [])]
+                state.discard_pending(target)
+            else:
+                log("target_error", target=rules.target_key(target), error=str(e))
+                state.add_pending(target)
+            continue
+        if raw:
+            seen[target] = raw.get("updated_at")
+        ignored += ign
+        refusals += refused
+        if unit:
+            units.append(unit)
+        else:
+            state.discard_pending(target)
+    return units, refusals, ignored
+
+
+def _examine(cfg, gl, state, directors, target, raw, todos):
+    """One target: (unit or None, refusal triggers, ignored To-Do ids)."""
+    agent, ignore = cfg["_user"], cfg["ignore_users"]
+    kind, iid = target
+    full = raw is None
+    if full:
+        raw = gl.get_item(kind, iid)
+    item = rules.normalize_item(kind, raw)
+    notes = rules.normalize_discussions(gl.discussions(kind, iid))
+    scan = rules.scan_triggers(item, notes, agent, state.handled_since(target), directors, ignore)
+    from_todos, refused, ignored = rules.todo_triggers(todos, item, notes, agent, directors, ignore,
+                                                       handled=state.handled(target))
+    triggers = rules.merge_triggers(from_todos, scan)
+    if not triggers:
+        return None, refused, ignored
+    if not full and kind == "mr":
+        # List responses lack diff_refs and the head pipeline.
+        item = rules.normalize_item(kind, gl.get_item(kind, iid))
+    return rules.make_unit(item, notes, triggers), refused, ignored
+
+
+# -- answering ------------------------------------------------------------------
+
+def post_reply(gl, target, triggers, body):
+    """Answer in the requests' thread, or as a top-level comment naming the requester."""
+    kind, iid = target
+    discussion_id, author = rules.reply_target(triggers)
+    if discussion_id:
+        try:
+            return gl.reply(kind, iid, discussion_id, body)
+        except Exception as e:  # noqa: BLE001 - e.g. the thread was deleted
+            log("reply_failed", target=rules.target_key(target), error=str(e))
+    prefix = "@%s " % author if author and not rules.mentions(body, author) else ""
+    return gl.comment(kind, iid, prefix + body)
+
+
+def ack(gl, unit):
+    """👀 on each request note (or on the item), like a person who has seen it."""
+    kind, iid = unit["target"]
+    on_item = False
+    for t in unit["triggers"]:
+        try:
+            if t["note_id"] is not None:
+                gl.award_emoji(kind, iid, t["note_id"])
+            elif not on_item:
+                gl.award_emoji(kind, iid)
+                on_item = True
+        except Exception as e:  # noqa: BLE001 - cosmetic
+            log("ack_failed", target=rules.target_key(unit["target"]), error=str(e))
+
+
+def agent_posted(cfg, gl, unit):
+    """True if the agent wrote a new note on the item during the job."""
+    kind, iid = unit["target"]
+    known = {n["id"] for n in unit["notes"]}
     try:
-        return {n["id"] for n in gl.notes(kind, iid)}
+        notes = rules.normalize_discussions(gl.discussions(kind, iid))
     except Exception as e:  # noqa: BLE001
-        log("note_snapshot_failed", kind=kind, iid=iid, error=str(e))
-        return None
+        log("posted_check_failed", target=rules.target_key(unit["target"]), error=str(e))
+        return False
+    return any(n["id"] not in known and rules.is_agent_note(n, cfg.get("_user")) for n in notes)
 
 
-def label_agent_writing(gl, user, kind, iid, known_ids, since, until):
-    """Safety net: give notes the agent posted during the job the full agent label
-    (AGENT COMMENT prefix + marker), and the MR description too."""
+def mark_done(gl, todo_ids):
+    for tid in todo_ids:
+        try:
+            gl.mark_todo_done(tid)
+        except Exception as e:  # noqa: BLE001 - it comes back next tick and is ignored then
+            log("todo_done_failed", todo=tid, error=str(e))
+
+
+def refuse(cfg, gl, t):
+    """One polite reply to a request from someone who may not direct the agent."""
+    if cfg["reply_to_unauthorized"]:
+        post_reply(gl, t["target"], [t], rules.refusal_text(t["author"], role_name(cfg["min_access_level"])))
+    mark_done(gl, t["todo_ids"])
+    log("refused", target=rules.target_key(t["target"]), author=t["author"], type=t["type"])
+
+
+def finalize(cfg, gl, state, unit, job_dir, outcome, facts):
+    target = unit["target"]
+    if facts is not None:
+        body = diagnose.format_comment(facts, cfg.get("_user"))
+        if job_dir:
+            try:
+                (Path(job_dir) / "diagnosis.md").write_text(body + "\n")
+            except OSError:
+                pass
+    else:
+        body = rules.fallback_reply(outcome, agent_posted(cfg, gl, unit))
+    if body:
+        try:
+            post_reply(gl, target, unit["triggers"], body)
+        except Exception as e:  # noqa: BLE001 - still record the job, or it would run again
+            log("post_reply_failed", target=rules.target_key(target), error=str(e))
+    mark_done(gl, unit["todo_ids"])
+    state.consume(target, unit["triggers"])
+    state.add_pending(target)  # look again: people may have commented while it ran
+    state.save()
+    log("job_end", target=rules.target_key(target), job_dir=str(job_dir), status=outcome.get("status"),
+        reason=(facts or {}).get("reason"), last_step=((facts or {}).get("steps") or [None])[-1],
+        mr_iid=outcome.get("mr_iid"), summary=(outcome.get("summary") or "")[:300])
+
+
+def execute(cfg, gl, state, unit, sleep=time.sleep):
+    """Worker thread: run one unit's job and answer."""
+    target = unit["target"]
+    log("job_start", target=rules.target_key(target), mode=unit["mode"],
+        triggers=[t["type"] for t in unit["triggers"]], todo_ids=unit["todo_ids"])
     try:
-        notes = [rules.normalize_note(n) for n in gl.notes(kind, iid)]
-        for nid in rules.notes_to_fix(notes, user, known_ids, since, until):
-            body = next(n["body"] for n in notes if n["id"] == nid)
-            gl.edit_note(kind, iid, nid, rules.agent_text(body))
-            log("agent_label_added", kind=kind, iid=iid, note_id=nid)
-        if kind == "mr":
-            desc = gl.get_item("mr", iid).get("description") or ""
-            if not rules.is_fully_marked(desc):
-                gl.update_description("mr", iid, rules.agent_text(desc))
-                log("agent_label_added", kind=kind, iid=iid, field="description")
-    except Exception as e:  # noqa: BLE001 - best effort, never fails a job
-        log("agent_label_failed", kind=kind, iid=iid, error=str(e))
-
-
-def label_followups(gl, user, since):
-    """Safety net for follow-up issues the agent filed during the job."""
-    try:
-        for raw in gl.items_created_after("issue", rules.PREFIX + "proposed", since.isoformat()):
-            desc = raw.get("description") or ""
-            if (raw.get("author") or {}).get("username") == user and not rules.is_fully_marked(desc):
-                gl.update_description("issue", raw["iid"], rules.agent_text(desc))
-                log("agent_label_added", kind="issue", iid=raw["iid"], field="description")
-    except Exception as e:  # noqa: BLE001
-        log("agent_label_failed", kind="followups", error=str(e))
-
-
-def execute(cfg, gl, user, action, sleep=time.sleep):
-    item = action.item
-    iid = item["iid"]
-    if action.kind == "revert_approved":
-        gl.set_label("issue", iid, "plan-review")
-        gl.comment("issue", iid, rules.revert_comment(cfg["approvers"], item.get("label_setter")))
-        log("reverted_approval", iid=iid, setter=item.get("label_setter"))
-        return
-    target = "mr" if action.kind == "feedback" else "issue"
-    gl.set_label(target, iid, action.running_label)
-    known = note_ids(gl, target, iid)
-    started = now_utc()
-    log("job_start", kind=action.kind, target=target, iid=iid)
-    try:
-        job_dir, outcome, facts = run_job(cfg, action, sleep=sleep)
+        job_dir, outcome, facts = run_job(cfg, unit, sleep=sleep)
     except Exception as e:  # noqa: BLE001
         job_dir, outcome = None, {"status": "failed", "summary": "Poller error: %s" % e}
         facts = diagnose.collect(cfg, None, "poller_error", detail=str(e))
-    finished = now_utc()
-    label, comment = rules.result_label(action.kind, outcome)
-    if label == "blocked":
-        if facts is None:
-            facts = diagnose.collect(cfg, job_dir, "agent_failed", detail=outcome.get("summary"))
-        comment = diagnose.format_comment(action.kind, facts)
-        if job_dir:
+    if STOPPING.is_set():
+        log("job_abandoned", target=rules.target_key(target), job_dir=str(job_dir))
+        return  # its To-Do items and the pending target bring it back after a restart
+    try:
+        finalize(cfg, gl, state, unit, job_dir, outcome, facts)
+    except Exception as e:  # noqa: BLE001
+        log("finalize_error", target=rules.target_key(target), error=str(e))
+
+
+class Scheduler:
+    """Runs up to max_concurrent_jobs jobs at once, at most one per issue or MR."""
+
+    def __init__(self, cfg, gl, state, directors, sleep=time.sleep):
+        self.cfg = cfg
+        self.gl = gl
+        self.state = state
+        self.directors = directors
+        self.sleep = sleep
+        self.pool = ThreadPoolExecutor(max_workers=max(1, cfg["max_concurrent_jobs"]),
+                                       thread_name_prefix="job")
+        self.running = {}
+        self.history = {}
+        self.seen = {}
+
+    def reap(self):
+        for target, fut in list(self.running.items()):
+            if fut.done():
+                del self.running[target]
+                if fut.exception():
+                    log("job_crashed", target=rules.target_key(target), error=str(fut.exception()))
+
+    def tick(self, dry_run=False):
+        self.reap()
+        started = now_utc()
+        capped = {t for t in self.history if rules.over_hourly_cap(
+            self.history, t, started, self.cfg["max_jobs_per_item_per_hour"])}
+        units, refusals, ignored = gather(self.cfg, self.gl, self.state, self.directors,
+                                          set(self.running) | capped, self.seen)
+        if dry_run:
+            for u in units:
+                log("would_run", target=rules.target_key(u["target"]), mode=u["mode"],
+                    triggers=["%s by %s" % (t["type"], t["author"]) for t in u["triggers"]],
+                    todo_ids=u["todo_ids"])
+            for t in refusals:
+                log("would_refuse", target=rules.target_key(t["target"]), author=t["author"])
+            if ignored:
+                log("would_ignore_todos", todo_ids=ignored)
+            if not units:
+                log("idle")
+            return units
+        mark_done(self.gl, ignored)
+        for t in refusals:
             try:
-                (Path(job_dir) / "diagnosis.md").write_text(comment + "\n")
-            except OSError:
-                pass
-    log("job_end", kind=action.kind, iid=iid, job_dir=str(job_dir), status=outcome.get("status"),
-        label=label, reason=(facts or {}).get("reason"),
-        last_step=((facts or {}).get("steps") or [None])[-1],
-        summary=(outcome.get("summary") or "")[:300])
-    if comment:
-        gl.comment(target, iid, comment)
-    gl.set_label(target, iid, label)
-    mr_iid = outcome.get("mr_iid")
-    if action.kind == "implement" and label == "in-review":
-        gl.set_label("mr", mr_iid, "in-review")
-    if not shared_identity(cfg):
-        return  # the agent's own account: its writing is told apart by author
-    label_agent_writing(gl, user, target, iid, known, started, finished)
-    if action.kind == "implement" and mr_iid:
-        # The MR may be new or (on a retry) existing: no snapshot, the time bound decides.
-        label_agent_writing(gl, user, "mr", mr_iid, None, started, finished)
-    if action.kind in ("implement", "feedback"):
-        label_followups(gl, user, started)
+                refuse(self.cfg, self.gl, t)
+            except Exception as e:  # noqa: BLE001
+                log("refuse_failed", target=rules.target_key(t["target"]), error=str(e))
+        start, deferred = rules.plan_work(units, self.cfg["max_concurrent_jobs"] - len(self.running))
+        for unit in deferred:
+            self.state.add_pending(unit["target"])
+            log("deferred", target=rules.target_key(unit["target"]))
+        for unit in start:
+            self.start(unit, started)
+        self.state.set_scan_since(started)
+        self.state.save()
+        if not units:
+            log("idle", running=len(self.running))
+        return start
+
+    def start(self, unit, now):
+        target = unit["target"]
+        # Pending until finalize has run: if the poller stops mid-job, a restart looks at
+        # the target again (scan-only requests have no To-Do item to bring them back).
+        self.state.add_pending(target)
+        ack(self.gl, unit)
+        self.history.setdefault(target, []).append(rules.iso(now))
+        self.history[target] = self.history[target][-20:]
+        self.running[target] = self.pool.submit(execute, self.cfg, self.gl, self.state, unit, self.sleep)
+
+    def wait(self):
+        for fut in list(self.running.values()):
+            fut.result()
+        self.reap()
+
+    def shutdown(self):
+        STOPPING.set()
+        kill_active()
+        self.pool.shutdown(wait=True)
 
 
 # -- poller ---------------------------------------------------------------------
 
-def fetch(gl, wanted, agent_user=None):
-    """wanted: [(kind, label, with_notes, with_events)] -> normalised items, deduped.
-    agent_user: the agent's own account (separate mode), whose label events are ignored."""
-    items, seen = [], set()
-    for kind, label, with_notes, with_events in wanted:
-        for raw in gl.list_items(kind, rules.PREFIX + label):
-            key = (kind, raw["iid"])
-            if key in seen:
-                continue
-            item_label = rules.agent_label(raw.get("labels"))
-            if item_label != label:
-                continue  # listed under another label it also carries; handled there
-            seen.add(key)
-            notes = gl.notes(kind, raw["iid"]) if with_notes else None
-            events = gl.label_events(kind, raw["iid"]) if with_events else None
-            items.append(rules.normalize(kind, raw, notes, events, agent_user=agent_user))
-    return items
-
-
-TICK_QUERY = [
-    ("mr", "in-review", True, False),
-    ("issue", "approved", False, True),
-    ("issue", "plan-review", True, False),
-    ("issue", "request", False, False),
-]
-RECOVER_QUERY = [
-    ("issue", "planning", False, False),
-    ("issue", "implementing", False, False),
-    ("mr", "revising", False, False),
-]
-
-
-def startup(cfg, gl, dry_run=False):
+def startup(cfg, gl):
     info = gl.current_user()
     user = info["username"]
+    expected = cfg.get("agent_username")
+    if expected and expected != user:
+        raise SystemExit("GITLAB_TOKEN belongs to %r, but agent_username is %r" % (user, expected))
     cfg["_user"] = user
     cfg["_user_info"] = info
-    cfg["_identity"] = resolve_identity(cfg, user)
-    gl.agent_prefix = shared_identity(cfg)
     if cfg.get("docker"):
-        info = gl.project_info() or {}
-        prefix = info.get("container_registry_image_prefix")
-        if prefix and info.get("container_registry_access_level", "enabled") != "disabled":
+        project = gl.project_info() or {}
+        prefix = project.get("container_registry_image_prefix")
+        if prefix and project.get("container_registry_access_level", "enabled") != "disabled":
             cfg["_registry_image"] = prefix
             cfg["_registry"] = prefix.split("/")[0]
             log("registry", image=prefix)
         else:
             log("registry_disabled", project=cfg.get("project_path"))
-    for name in cfg["approvers"]:
-        if not gl.user_exists(name):
-            raise SystemExit("approver %r is not a user on %s" % (name, cfg["gitlab_url"]))
-    for item, label in rules.recover(fetch(gl, RECOVER_QUERY, rules.agent_user(cfg))):
-        log("recover", kind=item["kind"], iid=item["iid"], frm=item["label"], to=label, dry_run=dry_run)
-        if not dry_run:
-            gl.set_label(item["kind"], item["iid"], label)
-    log("started", user=user, identity=cfg["_identity"], project=cfg.get("project_path"),
-        approvers=cfg["approvers"],
+    try:
+        level = gl.access_level(info["id"]) if info.get("id") is not None else None
+    except Exception as e:  # noqa: BLE001
+        level = None
+        log("own_access_unknown", error=str(e))
+    if level is not None and level < 30:
+        log("warning", message="the agent's account %s has %s on the project; it needs Developer "
+                               "to push and open MRs" % (user, role_name(level)))
+    log("started", user=user, project=cfg.get("project_path"),
+        min_role=role_name(cfg["min_access_level"]),
+        max_concurrent_jobs=cfg.get("max_concurrent_jobs"),
         model=cfg.get("model") or os.environ.get("ANTHROPIC_MODEL") or "not pinned",
         reviewer_model=reviewer_model(cfg, os.environ) or "off")
     return user
 
 
-def tick(cfg, gl, user, dry_run=False, sleep=time.sleep):
-    action = rules.decide(fetch(gl, TICK_QUERY, rules.agent_user(cfg)), cfg)
-    if action is None:
-        log("idle")
-        return None
-    log("action", kind=action.kind, item_kind=action.item["kind"], iid=action.item["iid"], dry_run=dry_run)
-    if not dry_run:
-        execute(cfg, gl, user, action, sleep=sleep)
-    return action
+def _terminate(signum, frame):
+    raise SystemExit(0)
 
 
 def run(cfg, once=False, dry_run=False):
     gl = Glab(cfg)
-    user = startup(cfg, gl, dry_run=dry_run)
-    while True:
-        try:
-            tick(cfg, gl, user, dry_run=dry_run)
-        except Exception as e:  # noqa: BLE001 - keep polling
-            log("tick_error", error=str(e))
+    startup(cfg, gl)
+    state = StateStore(Path(cfg["work_dir"]) / "state.json", now_utc())
+    scheduler = Scheduler(cfg, gl, state, Directors(gl, cfg))
+    signal.signal(signal.SIGTERM, _terminate)
+    try:
+        while True:
+            try:
+                scheduler.tick(dry_run=dry_run)
+            except Exception as e:  # noqa: BLE001 - keep polling
+                log("tick_error", error=str(e))
+                if once:
+                    raise
             if once:
-                raise
-        if once:
-            return
-        time.sleep(cfg["poll_interval_seconds"])
-
-
-def setup_labels(cfg):
-    gl = Glab(cfg)
-    for name in rules.AGENT_LABELS:
-        color, desc = LABEL_COLORS[name]
-        gl.create_label(rules.PREFIX + name, color, desc)
-        log("label", name=rules.PREFIX + name)
+                scheduler.wait()
+                return
+            time.sleep(cfg["poll_interval_seconds"])
+    finally:
+        scheduler.shutdown()
 
 
 def install_home(dest=None, src=None):
@@ -737,10 +1017,10 @@ def install_home(dest=None, src=None):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="agent.poller")
-    p.add_argument("command", nargs="?", default="run", choices=["run", "setup-labels", "install-home"])
+    p.add_argument("command", nargs="?", default="run", choices=["run", "install-home"])
     p.add_argument("--config", help="project config JSON")
-    p.add_argument("--once", action="store_true", help="run one tick and exit")
-    p.add_argument("--dry-run", action="store_true", help="print the action without running it")
+    p.add_argument("--once", action="store_true", help="run one tick, wait for its jobs, and exit")
+    p.add_argument("--dry-run", action="store_true", help="print the work a tick would start, without writing")
     p.add_argument("--dest", help="install-home: target dir (default %s)" % DEFAULT_CLAUDE_HOME)
     args = p.parse_args(argv)
     if args.command == "install-home":
@@ -751,11 +1031,7 @@ def main(argv=None):
         return 0
     if not args.config:
         p.error("--config is required")
-    cfg = load_config(args.config)
-    if args.command == "setup-labels":
-        setup_labels(cfg)
-        return 0
-    run(cfg, once=args.once, dry_run=args.dry_run)
+    run(load_config(args.config), once=args.once, dry_run=args.dry_run)
     return 0
 
 

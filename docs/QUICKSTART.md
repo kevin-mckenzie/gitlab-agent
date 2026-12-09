@@ -25,7 +25,7 @@ mkdir -m 700 -p ~/.config/gitlab-agent
 cp config/project.example.json ~/.config/gitlab-agent/payments-api.json
 ```
 
-Edit it. These fields are required; the poller exits with `config ... is missing: ...` without them: `gitlab_url`, `project_id`, `project_path`, `default_branch`, `approvers`, `work_dir`, `test_command`. Everything else has a default.
+Edit it. These fields are required; the poller exits with `config ... is missing: ...` without them: `gitlab_url`, `project_id`, `project_path`, `default_branch`, `work_dir`, `test_command`. Everything else has a default.
 
 ```json
 {
@@ -34,7 +34,9 @@ Edit it. These fields are required; the poller exits with `config ... is missing
   "project_id": 123,
   "project_path": "team/payments-api",
   "default_branch": "main",
-  "approvers": ["your.username", "teammate.username"],
+  "agent_username": "claude-bot",
+  "min_access_level": 30,
+  "max_concurrent_jobs": 3,
   "branch_prefix": "agent/",
   "work_dir": "~/gitlab-agent/work/payments-api",
   "poll_interval_seconds": 60,
@@ -46,7 +48,9 @@ Edit it. These fields are required; the poller exits with `config ... is missing
 ```
 
 Tips:
-- `approvers` are GitLab usernames. Only their comments and their `agent::approved` labels count.
+- `agent_username` is the agent account's username (step 1b). The poller refuses to start if `GITLAB_TOKEN` belongs to anyone else.
+- `min_access_level` decides who can direct the agent: 30 = Developer (default), 40 = Maintainer. Anyone below it who mentions the agent gets a polite reply and nothing else.
+- `project_id` must be the numeric id: the To-Do API filters by it.
 - `allowed_test_commands` must cover every tool the agent needs to run tests and lint. If it's missing one, the job's diagnosis lists the refused commands.
 - `docker`: leave it `null` unless the agent needs Docker (to build images, run containers, or push to the project's registry). To turn it on, use an object:
   ```json
@@ -59,13 +63,15 @@ Tips:
 
 ## 1b. The agent's GitLab account
 
-Give the agent its own account if you can: then its comments, MRs and commits are its own, and you can approve its MRs. You need to be an Owner of the top-level group.
+The agent needs its own account: its comments, MRs and commits are its own, people @mention it by its username, and you can approve its MRs. You need to be an Owner of the top-level group.
+
+If service accounts aren't available, an admin can create an ordinary user for the agent instead; give it the Developer role the same way.
 
 GitLab calls these **service accounts**. On a self-managed instance they need Premium or Ultimate, and an admin must allow top-level group owners to create them (see [NETWORK-NOTES](../NETWORK-NOTES.md)). In the UI, use the top-level group's **Settings → Service accounts**. With glab (your own token loaded, `GROUP` = the top-level group's id):
 
 ```bash
 # 1. Create the account. Note the "id" and "username" it returns.
-glab api -X POST groups/$GROUP/service_accounts -f name="GitLab agent" -f username=gitlab-agent-bot
+glab api -X POST groups/$GROUP/service_accounts -f name="Claude" -f username=claude-bot
 
 # 2. Give it a token. The output's "token" goes into the .env below; it is shown only once.
 glab api -X POST groups/$GROUP/service_accounts/<id>/personal_access_tokens \
@@ -76,16 +82,14 @@ glab api -X POST groups/$GROUP/members -f user_id=<id> -f access_level=30
 #   or: glab api -X POST projects/123/members -f user_id=<id> -f access_level=30
 ```
 
-Keep yourself in `approvers` and leave the bot out. The poller then runs in **separate** mode by itself.
-
-**If service accounts aren't available**, use your own personal access token in step 2 instead. With you in `approvers`, the poller runs in **shared** mode: everything the agent writes starts with an `AGENT COMMENT` line, and commits carry your name. You can switch to a service account later by changing only `GITLAB_TOKEN`. See the README's [GitLab identity](../README.md#gitlab-identity-the-agents-own-account-or-yours) section.
+The username is what people type: with `claude-bot`, the team writes `@claude-bot`. Pick something short. A person's own token can't stand in: GitLab creates no To-Do items for mentions of yourself.
 
 ## 2. Secrets
 
 Create `~/.config/gitlab-agent/payments-api.env`:
 
 ```
-GITLAB_TOKEN=glpat-...            # the agent's token (or yours); scopes: api, write_repository
+GITLAB_TOKEN=glpat-...            # the agent account's token; scopes: api, write_repository
 CLAUDE_CODE_OAUTH_TOKEN=...       # from `claude setup-token`
 ```
 
@@ -104,7 +108,7 @@ chmod 600 ~/.config/gitlab-agent/payments-api.env
 
 Your own `~/.claude/settings.json` is not used, because the agent has its own config dir. The service reads only the `.env` file, not your shell profile. When you test by hand, your exported shell variables count too.
 
-**Second-opinion reviewer (optional).** Set `reviewer_model` in the config, or `GITLAB_AGENT_REVIEWER_MODEL=...` in the `.env` (the config wins). When either is set, implement and feedback jobs run the built-in `/code-review` and `/security-review` as usual (on the agent's model), then ask the `reviewer` subagent, running on this model, for a second review and fix what it finds. When neither is set, there is no second review.
+**Second-opinion reviewer (optional).** Set `reviewer_model` in the config, or `GITLAB_AGENT_REVIEWER_MODEL=...` in the `.env` (the config wins). When either is set, full (write) jobs run the built-in `/code-review` and `/security-review` as usual (on the agent's model), then ask the `reviewer` subagent, running on this model, for a second review and fix what it finds. When neither is set, there is no second review.
 
 The poller's `started` log line shows what's in effect, e.g. `"model": "not pinned", "reviewer_model": "claude-opus-5-5"`.
 
@@ -122,58 +126,46 @@ This writes `~/.config/systemd/user/gitlab-agent@.service` (pointing at this che
 
 If the model endpoint needs env vars (base URL, CA certs), add them under `env` in `~/.config/gitlab-agent/claude/settings.json`. Re-running `make install` keeps them.
 
-## 4. Create the labels in the project
+## 4. Try it by hand
+
+Load the env, then do a dry run. It reads GitLab but changes nothing:
 
 ```bash
 set -a; . ~/.config/gitlab-agent/payments-api.env; set +a
 CFG=~/.config/gitlab-agent/payments-api.json
 
-python3 -m agent.poller --config $CFG setup-labels
-```
-
-```
-{"ts": "...", "event": "label", "name": "agent::proposed"}
-{"ts": "...", "event": "label", "name": "agent::request"}
-...                                   (10 labels, ending with agent::split)
-```
-
-## 5. Try it by hand
-
-In the same shell (env loaded), do a dry run. It reads GitLab but changes nothing:
-
-```bash
 python3 -m agent.poller --config $CFG --once --dry-run
 ```
 
 ```
-{"ts": "...", "event": "started", "user": "gitlab-agent-bot", "identity": "separate", "project": "team/payments-api", "approvers": [...]}
+{"ts": "...", "event": "started", "user": "claude-bot", "project": "team/payments-api", "min_role": "Developer", ...}
 {"ts": "...", "event": "idle"}
 ```
 
-Check that `user` and `identity` are what you expect: `separate` with the agent's account, `shared` with your own token. At startup the poller also checks that each approver exists. If one doesn't, it exits with `approver 'x' is not a user on ...`.
+Check that `user` is the agent's account. The first run starts watching from now: comments from before that are never answered, but pending To-Do items are.
 
-Now label a small, low-risk issue (say #42) `agent::request` in GitLab and run the dry run again:
+Now, in GitLab, comment on a small issue (say #42): `@claude-bot what would it take to fix this?`. Run the dry run again:
 
 ```
-{"ts": "...", "event": "action", "kind": "plan", "item_kind": "issue", "iid": 42, "dry_run": true}
+{"ts": "...", "event": "would_run", "target": "issue:42", "mode": "write", "triggers": ["mention by you"], "todo_ids": [...]}
 ```
 
-Run one tick for real. This runs the plan job:
+Run one tick for real. It starts the job and waits for it:
 
 ```bash
 python3 -m agent.poller --config $CFG --once
 ```
 
 ```
-{"ts": "...", "event": "job_start", "kind": "plan", "target": "issue", "iid": 42}
-{"ts": "...", "event": "claude_run", "kind": "plan", "attempt": 1, "returncode": 0, "num_turns": ..., "cost_usd": ...}
-{"ts": "...", "event": "job_end", "kind": "plan", "iid": 42, "status": "ok", "label": "plan-review",
- "job_dir": "/home/you/gitlab-agent/work/payments-api/jobs/<timestamp>-plan-42", ...}
+{"ts": "...", "event": "job_start", "target": "issue:42", "mode": "write", "triggers": ["mention"], ...}
+{"ts": "...", "event": "claude_run", "job": "<timestamp>-issue-42", "attempt": 1, "returncode": 0, "num_turns": ..., "cost_usd": ...}
+{"ts": "...", "event": "job_end", "target": "issue:42", "status": "ok",
+ "job_dir": "/home/you/gitlab-agent/work/payments-api/jobs/<timestamp>-issue-42", ...}
 ```
 
-Issue #42 now has a plan comment by the agent's account (in shared mode it is by you, and starts with `AGENT COMMENT`), and it's labelled `agent::plan-review`. The job directory has the prompt, the Claude output and `outcome.json`, which is useful if something looks off.
+Your comment has a 👀 from the agent and a reply in its thread. The job directory has `request.md` (what the agent was told), the prompt, the Claude output and `outcome.json`, which is useful if something looks off.
 
-## 6. Run it as a service
+## 5. Run it as a service
 
 ```bash
 loginctl enable-linger $USER                         # once, so it survives logout
@@ -183,20 +175,19 @@ journalctl --user -u gitlab-agent@payments-api -f
 
 The name after `@` picks the files: `gitlab-agent@payments-api` reads `payments-api.json` and `payments-api.env`. To add another project, create another pair of files and run `systemctl --user enable --now gitlab-agent@<name>`.
 
-Stop or restart it with `systemctl --user stop|restart gitlab-agent@payments-api`. After a restart, items left mid-job (`planning`, `implementing`, `revising`) go back to the label that triggers them, so they run again.
+Stop or restart it with `systemctl --user stop|restart gitlab-agent@payments-api`. Stopping kills running jobs. Their To-Do items stay pending, so they run again after the restart.
 
-## 7. Day to day (all in GitLab)
+## 6. Day to day (all in GitLab)
 
-1. **Request:** anyone labels an issue `agent::request`. The agent posts a plan and sets `agent::plan-review`.
-2. **Review the plan:** an approver comments to get a revised plan, or sets `agent::approved`. For an issue that's too big, or that bundles unrelated requests, the agent posts a **split proposal** instead: a list of smaller issues in a suggested order. Discuss it the same way ("merge 2 and 3", "don't split"). Approving it files the children as `agent::proposed` issues linked to the original, and labels the original `agent::split`. Close the original, then relabel each child `agent::request` when you want it planned.
-3. **Implement:** the agent works on branch `agent/42-<slug>`. It runs scoped tests, `/simplify`, `/code-review --fix` and `/security-review`, then the full `test_command` once. It opens an MR and sets `agent::in-review` on the issue and the MR.
-4. **Review the MR:** comment on it and the agent pushes fixes and replies in the threads. Or merge it.
-5. **Follow-ups:** problems the agent notices become `agent::proposed` issues. Relabel one `agent::request` to have it picked up.
+Treat it like a remote teammate with Developer access:
 
-If a job fails, the item gets `agent::blocked` and a diagnosis comment (also saved as `diagnosis.md` in the job directory). To retry:
+- **Ask anything**: `@claude-bot how does auth refresh work?`, or on a line in an MR diff, `@claude-bot can this be null here?`. It answers in the thread.
+- **Ask for a change**: `@claude-bot please add a --dry-run flag to the export command`. Small, clear requests get a branch (`agent/<iid>-<slug>`), tests, `/simplify`, `/code-review --fix`, `/security-review`, the full `test_command`, and an MR with you as reviewer. Big or unclear ones get a plan first; reply **go** to build it.
+- **Assign it an issue**: it posts a plan, or questions, or a proposal to split the issue into smaller ones, and waits. Reply in the issue (no @ needed): answers and change requests get a revised plan, and "go" from any developer gets it built. An approved split files the child issues and links them; assign the agent any of those when you want them.
+- **Request its review** on an MR: it leaves inline comments and a summary. It never approves.
+- **Comment on its MRs** as you would on anyone's: it pushes fixes and replies in each thread (it doesn't resolve them). If its pipeline fails or the MR conflicts, it fixes that too.
+- **Assign it an MR** to take it over: unresolved threads, pipeline, conflicts.
 
-| Failed job | Set this label |
-|---|---|
-| plan / revise | `agent::request` on the issue |
-| implement | `agent::approved` to rebuild from the same plan, or `agent::request` to re-plan |
-| feedback | `agent::in-review` on the MR, then comment again |
+It merges nothing: you do. Problems it notices along the way become new issues (at most `max_new_issues_per_job` per job).
+
+If a job fails, the agent replies in the thread with a diagnosis (also saved as `diagnosis.md` in the job directory). To retry, mention it again there.

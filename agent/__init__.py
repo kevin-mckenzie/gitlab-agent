@@ -1,1 +1,2 @@
-"""GitLab agent POC: a poller that runs headless Claude Code for agent:: labelled items."""
+"""GitLab agent: a poller that lets a team work with headless Claude Code as a teammate
+through @mentions, assignments, review requests and thread replies."""

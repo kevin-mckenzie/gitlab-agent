@@ -10,10 +10,9 @@ import subprocess
 import time
 from urllib.parse import quote, urlencode
 
-from agent.rules import AGENT_LABELS, PREFIX, agent_text
+from agent.rules import KIND_PATH, agent_text
 
 RETRY_STATUSES = (429, 500, 502, 503, 504)
-KIND_PATH = {"issue": "issues", "mr": "merge_requests"}
 
 # NOTE FOR NETWORK AGENT: glab reports API errors on stderr as e.g.
 # "glab: 404 Not Found (HTTP 404)". Check the format on the pinned glab version;
@@ -73,13 +72,12 @@ def glab_env(cfg, base=None):
 class Glab:
     def __init__(self, cfg, run=subprocess.run, sleep=time.sleep, retries=4):
         self.bin = cfg.get("glab_bin", "glab")
+        self.project_id = cfg["project_id"]
         self.project = "projects/%s" % quote(str(cfg["project_id"]), safe="")
         self.env = glab_env(cfg)
         self._run = run
         self._sleep = sleep
         self.retries = retries
-        # Visible AGENT COMMENT line on comments: shared identity only (set by poller.startup).
-        self.agent_prefix = True
 
     # -- core ---------------------------------------------------------------
 
@@ -112,81 +110,75 @@ class Glab:
     def current_user(self):
         return self.api("user")
 
-    def user_exists(self, username):
-        return bool(self.api("users", query={"username": username}))
-
     def project_info(self):
         return self.api(self.project)
-
-    def list_items(self, kind, label):
-        return self.api(
-            "%s/%s" % (self.project, KIND_PATH[kind]),
-            query={"state": "opened", "labels": label, "per_page": 100},
-            paginate=True,
-        ) or []
-
-    def items_created_after(self, kind, label, since_iso):
-        return self.api(
-            "%s/%s" % (self.project, KIND_PATH[kind]),
-            query={"labels": label, "created_after": since_iso, "per_page": 100},
-            paginate=True,
-        ) or []
 
     def get_item(self, kind, iid):
         return self.api(self._item(kind, iid))
 
-    def notes(self, kind, iid):
-        """User notes, oldest first, system notes dropped."""
-        raw = self.api(
-            self._item(kind, iid) + "/notes",
-            query={"sort": "asc", "order_by": "created_at", "per_page": 100},
-            paginate=True,
-        ) or []
-        return [n for n in raw if not n.get("system")]
+    def todos(self):
+        """The token user's pending To-Do items on this project."""
+        # NOTE FOR NETWORK AGENT: check that a service account gets To-Do items for
+        # mentions, assignments and review requests on the instance (GET /todos).
+        return self.api("todos", query={"project_id": self.project_id, "state": "pending",
+                                        "per_page": 100}, paginate=True) or []
 
-    def label_events(self, kind, iid):
-        # NOTE FOR NETWORK AGENT: check resource_label_events against /help/api.
+    def list_updated(self, kind, since_iso):
+        """Issues or MRs (any state) updated after since_iso, oldest update first."""
+        # NOTE FOR NETWORK AGENT: check that a new comment bumps an item's updated_at, so
+        # updated_after finds replies that create no To-Do item.
         return self.api(
-            self._item(kind, iid) + "/resource_label_events",
-            query={"per_page": 100},
+            "%s/%s" % (self.project, KIND_PATH[kind]),
+            query={"updated_after": since_iso, "order_by": "updated_at", "sort": "asc",
+                   "scope": "all", "per_page": 100},
             paginate=True,
         ) or []
+
+    def discussions(self, kind, iid):
+        return self.api(self._item(kind, iid) + "/discussions", query={"per_page": 100},
+                        paginate=True) or []
+
+    def access_level(self, user_id):
+        """The user's access level on the project (inherited too); 0 if not a member."""
+        # NOTE FOR NETWORK AGENT: check GET projects/:id/members/all/:user_id on the instance.
+        try:
+            member = self.api("%s/members/all/%s" % (self.project, user_id))
+        except GlabError as e:
+            if e.status == 404:
+                return 0
+            raise
+        return int((member or {}).get("access_level") or 0)
+
+    def user_id(self, username):
+        users = self.api("users", query={"username": username}) or []
+        return users[0]["id"] if users else None
 
     # -- writes -------------------------------------------------------------
 
-    def set_label(self, kind, iid, new):
-        """Make agent::<new> the only agent:: label. Removing the others explicitly
-        also covers instances where scoped labels aren't exclusive (GitLab Free)."""
-        others = [PREFIX + name for name in AGENT_LABELS if name != new]
-        return self.api(
-            self._item(kind, iid),
-            method="PUT",
-            fields={"add_labels": PREFIX + new, "remove_labels": ",".join(others)},
-        )
-
     def comment(self, kind, iid, body):
-        """Post a note labelled as the agent's (hidden marker, plus the AGENT COMMENT prefix
-        in shared mode)."""
+        """Post a top-level note, marked as the agent's."""
         return self.api(self._item(kind, iid) + "/notes", method="POST",
-                        fields={"body": agent_text(body, prefix=self.agent_prefix)})
+                        fields={"body": agent_text(body)})
 
-    def edit_note(self, kind, iid, note_id, body):
-        return self.api(
-            "%s/notes/%s" % (self._item(kind, iid), note_id), method="PUT", fields={"body": body}
-        )
+    def reply(self, kind, iid, discussion_id, body):
+        """Reply in a thread, marked as the agent's."""
+        return self.api("%s/discussions/%s/notes" % (self._item(kind, iid), discussion_id),
+                        method="POST", fields={"body": agent_text(body)})
 
-    def update_description(self, kind, iid, description):
-        return self.api(self._item(kind, iid), method="PUT", fields={"description": description})
+    def mark_todo_done(self, todo_id):
+        return self.api("todos/%s/mark_as_done" % todo_id, method="POST")
 
-    def create_label(self, name, color, description):
+    def award_emoji(self, kind, iid, note_id=None, name="eyes"):
+        """React to a note (or the item itself). Already awarded is fine."""
+        # NOTE FOR NETWORK AGENT: check the award_emoji endpoints for notes, including
+        # MR diff notes, and the status returned when the emoji is already there.
+        path = self._item(kind, iid)
+        if note_id is not None:
+            path += "/notes/%s" % note_id
         try:
-            return self.api(
-                self.project + "/labels",
-                method="POST",
-                fields={"name": name, "color": color, "description": description},
-            )
+            return self.api(path + "/award_emoji", method="POST", fields={"name": name})
         except GlabError as e:
-            if e.status == 409:  # already exists
+            if e.status in (400, 404, 409):
                 return None
             raise
 
